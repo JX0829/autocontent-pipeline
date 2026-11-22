@@ -251,6 +251,16 @@ def exec_expand_script(ctx: StepContext) -> dict[str, str]:
     if codes:
         raise ExecutorError(f"物料绑定自证失败：{'、'.join(codes)}（见 material_binding.json）")
 
+    # ---- 简介必须以物料正文为基底（只删不改），这里再做一次硬保证 ----
+    # hotspot_extractor 里已有同款覆盖，但课文分支会提前 return、其它未来路径也可能绕过，
+    # 所以在「落 draft_script.json 之前」统一收口：物料有 body 就用它。
+    from src.utils.video_desc import material_body_desc
+    _mb = material_body_desc(man) if str(man.get("body") or "").strip() else ""
+    if _mb and str(final.get("video_desc") or "").strip() != _mb:
+        print(f"      · 简介改以物料正文为基底（{len(str(final.get('video_desc') or ''))} 字 → {len(_mb)} 字）")
+        final["video_desc"] = _mb
+        final["video_desc_source"] = "material.body"
+
     out = _write_json(ctx.out("draft_script.json"), final)
     return {"draft_script": str(out), "material_binding": str(ctx.out("material_binding.json"))}
 

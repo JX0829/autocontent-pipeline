@@ -267,18 +267,54 @@ def generate_desc(draft: dict, llm=None) -> str:
         return ""
 
 
-def ensure_desc(run_root: Path | str, draft: dict) -> str:
-    """取该 run 的简介：draft.video_desc **原样** → description.txt → 旁白兜底。
+def material_body_from_run(run_root: Path | str) -> str:
+    """从 run 目录取物料正文（manifest.json / material.json 里的 `body`）。"""
+    root = Path(run_root)
+    for name in ("material.json", "manifest.json"):
+        p = root / name
+        if not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        body = str((data or {}).get("body") or "").strip()
+        if body:
+            return body
+    return ""
 
-    2026-11-22 用户口径：**正文原样下发，不许二次改写**。
-    以前这里有第三步「LLM 生成人话简介并落盘」（generate_desc），它会把
-    物料里的 `+26%` / `-32.7%` 改写成「涨了三成多」；而回读比对的是改写后的
-    文本，所以一路放行。现在这条 LLM 改写路径**不再执行**。
+
+def only_deletion(source: str, out: str) -> bool:
+    """`out` 是否只是从 `source` 里**删**出来的（不增字、不改字、不换序）。
+
+    「简介以物料正文为基底，只删不改」的可执行判据：忽略空白后，
+    out 必须是 source 的**顺序子序列**。删掉整句/整行允许，改写一个字都不行。
+    """
+    s = re.sub(r"\s+", "", str(source or ""))
+    o = re.sub(r"\s+", "", str(out or ""))
+    if not s or not o:
+        return False
+    it = iter(s)
+    return all(ch in it for ch in o)
+
+
+def ensure_desc(run_root: Path | str, draft: dict) -> str:
+    """取该 run 的简介：**物料正文为基底，只删不改**。
+
+    2026-11-22 用户口径（第二次强调）：简介不许 LLM 改写 —— 改写会把
+    「十亿到一百亿」这类精确数字抹掉。所以优先级：
+      1. run 目录里的物料 `body`（manifest.json / material.json）→ 原样返回
+      2. draft.video_desc（老 run 才有，可能是 LLM 文本）→ 原样返回
+      3. description.txt 缓存 → 旁白兜底
+    截断由 provider 按平台上限、**按整行**处理（只删不改）。
     """
     run_root = Path(run_root)
+    body = material_body_from_run(run_root)
+    if body:
+        return body
+
     vd = str(draft.get("video_desc") or "").strip()
     if vd:
-        # 原文直出：不再 humanize（humanize 会删命令/文件名词，等于改内容）
         return vd
 
     cache = run_root / "description.txt"
@@ -287,7 +323,6 @@ def ensure_desc(run_root: Path | str, draft: dict) -> str:
         if len(cached) >= 40:
             return cached
 
-    # 老 run 没有 video_desc：用原文摘要/旁白兜底，**不调 LLM 复写**
     return _draft_desc(draft)
 
 
@@ -313,12 +348,16 @@ def build_desc(draft: dict, tags=None, platform: str = "channels",
     tag_str = _tags_str(tags) if include_tags else ""
     title = str(draft.get("title") or "").strip()
 
-    # 2026-11-22：发布前数字保真校验（正文原样下发，禁止二次改写）
-    _src = str(draft.get("fact_summary_150") or draft.get("video_desc") or "")
-    _bad = check_desc_fidelity(_src, body)
-    if _bad:
-        raise DescFidelityError(
-            f"DESC_NUMBERS_DROPPED: 正文与原文不一致 {_bad[:5]}（原文 {_src[:60]!r}）")
+    # 2026-11-22：只删不改闸门 —— 基底是物料正文，下发文本只能从它删出来。
+    # 以前这里拿 fact_summary（LLM 摘要）当基准，和改写后的 desc 比，于是每次发布
+    # 都报假警；现在基准 = 物料正文本身，判据 = 顺序子序列（不增字/不改字/不换序）。
+    _src = material_body_from_run(run_root) if run_root else ""
+    if not _src:
+        _src = str(draft.get("video_desc") or "")
+    if _src and not only_deletion(_src, body):
+            raise DescFidelityError(
+                "DESC_REWRITTEN: 正文不是物料原文的删减版（有增字/改字/换序）"
+                f"（原文 {_src[:40]!r} / 下发 {body[:40]!r}）")
 
     if platform == "douyin":
         # 三段式（标题留空：抖音「作品标题」是独立输入框，由发布器单独填并自证）。
