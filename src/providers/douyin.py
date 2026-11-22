@@ -56,6 +56,16 @@ def _caption_matches(actual: str, expected: str) -> bool:
     if a == e:
         return True
 
+    # 2026-11-22 假阴性：抖音会把正文里的 `\n\n` 吞掉（段落换行折叠），
+    # 内容一字不差、数字全在，但长度 253 vs 257 → 旧判据直接 CAPTION_MISMATCH，
+    # 片子白跑一趟。所以**先按「去全部空白」比内容**，一致即放行。
+    a_ns, e_ns = re.sub(r"\s+", "", a), re.sub(r"\s+", "", e)
+    if a_ns == e_ns:
+        if a != e:
+            logger.info("CAPTION_WS_DIFF: 仅空白差异（平台折叠换行），内容一致放行 len=%d→%d",
+                        len(e), len(a))
+        return True
+
     a2, e2 = _strip_tail_noise(a), _strip_tail_noise(e)
     if a2 == e2:
         return True
