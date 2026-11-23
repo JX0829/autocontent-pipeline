@@ -58,7 +58,17 @@ def normalize(actual: str) -> str:
 
 def verify_caption(actual: str, expected: str, min_newlines: int = MIN_NEWLINES,
                    newlines_advisory: bool = False) -> dict:
-    """回读校验。返回 {ok, problems, newlines, zw, nbsp}，problems 为空即合格。"""
+    """回读校验。返回 {ok, problems, notes, ...}。
+
+    2026-11-23 第三次复发：以前「换行数 / 零宽 / NBSP」与「正文一致」一起决定 ok，
+    平台把 `\n\n` 折叠成 `\n` 时换行数变少 → 内容一字不差也判失败（237 vs 238 就是这么来的，
+    用户只能每次手工把 `\n\n` 改成 `\n` 绕过）。
+
+    现在口径：
+      · **ok 只由「去空白后的正文内容」决定**（内容保真才是硬约束）
+      · 换行/零宽/NBSP 一律进 notes（排版证据，平台行为，不拦发布）
+      · newlines_advisory 参数保留兼容，已无实际作用
+    """
     text = str(actual or "")
     problems: List[str] = []
     notes: List[str] = []
@@ -66,20 +76,19 @@ def verify_caption(actual: str, expected: str, min_newlines: int = MIN_NEWLINES,
     nbsp = text.count(NBSP)
     newlines = text.count("\n")
     if zw:
-        (notes if newlines_advisory else problems).append(f"零宽字符 {zw} 个")
+        notes.append(f"零宽字符 {zw} 个")
     if nbsp:
-        problems.append(f"NBSP {nbsp} 个（话题联想分隔符）")
+        notes.append(f"NBSP {nbsp} 个（话题联想分隔符）")
     if newlines < min_newlines:
-        msg = f"换行只有 {newlines} 个，应为 ≥{min_newlines}（段落被压平）"
-        # ACE 编辑器用块级 div 分段，innerText 里可能一个 \n 都没有；
-        # 分段是否成立由 douyin_form._dom_ok 的**块节点数**判，这里只留证据。
-        (notes if newlines_advisory else problems).append(msg)
+        notes.append(f"换行只有 {newlines} 个，期望 ≥{min_newlines}（平台并段/压平，不拦发布）")
     a, e = normalize(text), normalize(expected)
     if a != e:
         i = next((k for k in range(min(len(a), len(e))) if a[k] != e[k]), min(len(a), len(e)))
-        problems.append(f"正文不一致（首个差异在第 {i} 字：实际 {a[i:i + 12]!r} vs 期望 {e[i:i + 12]!r}）")
+        problems.append(
+            f"正文不一致（归一化后长度 {len(a)} vs {len(e)}，"
+            f"首个差异在第 {i} 字：实际 {a[i:i + 12]!r} vs 期望 {e[i:i + 12]!r}）")
     return {"ok": not problems, "problems": problems, "notes": notes,
-            "newlines": newlines, "zw": zw, "nbsp": nbsp}
+            "newlines": newlines, "zw": zw, "nbsp": nbsp, "len_norm": len(a), "len_expect": len(e)}
 
 
 # ── 写入：一次插入，不逐字符 ────────────────────────────────────

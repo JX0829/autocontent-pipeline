@@ -237,8 +237,16 @@ def fill_caption(page, text: str) -> bool:
               const wantLines = String(exp).split(NL).filter(x => x.trim()).length;
               const want = norm(exp);
               const gotNorm = norm(flat);
-              return {ok: gotNorm === want && lines >= wantLines,
-                      textOk: gotNorm === want, lines, blocks, innerLines, wantLines,
+              // 2026-11-23 第三次复发：`lines >= wantLines` 曾与内容一致**同在一个 ok 判据里**，
+              // 平台把 `\n\n` 折叠成 `\n`（或直接并段）时块数变少 → 明明内容一字不差却判失败，
+              // 只能每次手工把 `\n\n` 改成 `\n` 绕过。排版是平台行为，不能卡发布：
+              //   · textOk  = 去空白后内容一致（硬判据）
+              //   · layoutOk = 段数是否保持（仅证据，不拦）
+              return {ok: gotNorm === want,
+                      textOk: gotNorm === want,
+                      layoutOk: lines >= wantLines,
+                      merged: Math.max(0, wantLines - lines),
+                      lines, blocks, innerLines, wantLines,
                       linesSource: blocks ? 'block_children' : 'inner_text',
                       gotLen: gotNorm.length, wantLen: want.length};
             }""",
@@ -258,6 +266,12 @@ def fill_caption(page, text: str) -> bool:
 
     res = insert_caption(page, editor, body, logger=logger)
     ok, dom = _dom_ok()
+    if ok and dom.get("merged"):
+        # 内容一致、只是平台把空行并掉了 —— 记录证据，不拦发布（2026-11-23 第三次复发）
+        logger.info("CAPTION_LAYOUT_MERGED: 段落被平台合并 merged=%s lines=%s wantLines=%s，"
+                    "内容一致（内容长度 %s==%s）→ 放行",
+                    dom.get("merged"), dom.get("lines"), dom.get("wantLines"),
+                    dom.get("gotLen"), dom.get("wantLen"))
     if not ok:
         # insert_caption 的「换行数 ≥2」在 ACE 编辑器里是假红（段落是 .ace-line div，
         # innerText 不含 \n），所以以 DOM 判据为准；真不合格才清空重试一次。
@@ -265,6 +279,13 @@ def fill_caption(page, text: str) -> bool:
         _clear()
         res = insert_caption(page, editor, body, logger=logger)
         ok, dom = _dom_ok()
+        if ok and dom.get("merged"):
+            logger.info("CAPTION_LAYOUT_MERGED（重试后）: merged=%s，内容一致 → 放行",
+                        dom.get("merged"))
+        if not ok:
+            logger.error("CAPTION_TEXT_MISMATCH: gotLen=%s wantLen=%s lines=%s wantLines=%s "
+                         "（只有内容不一致才拦；段数差异不拦）",
+                         dom.get("gotLen"), dom.get("wantLen"), dom.get("lines"), dom.get("wantLines"))
     logger.info("正文写入 策略=%s 校验=%s", res["strategy"], dom)
     return ok
 

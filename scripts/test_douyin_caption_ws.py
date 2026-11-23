@@ -53,6 +53,36 @@ def main() -> int:
     check("② 回读为空 → 必须拦", not _caption_matches("", EXPECT))
     check("② 截断一半 → 必须拦", not _caption_matches(EXPECT[:len(EXPECT) // 2], EXPECT))
 
+    # ── ③ 第三次复发：长度/段数比较必须在归一化之后 ──────────────
+    # 事故：平台把 \n\n 并成 \n（或整段并平），原始长度 237≠238 就直接判死，
+    #       压根没走到归一化 —— 用户只能每次手工把 \n\n 改成 \n 绕过。
+    from src.utils.douyin_caption import verify_caption
+
+    exp3 = "第一段讲结论，十亿参数。\n\n第二段讲背景，一百亿。\n\n第三段提醒，0.13 秒。"
+    merged = "第一段讲结论，十亿参数。\n第二段讲背景，一百亿。\n第三段提醒，0.13 秒。"
+    flat = "第一段讲结论，十亿参数。第二段讲背景，一百亿。第三段提醒，0.13 秒。"
+
+    v1 = verify_caption(merged, exp3)
+    check("③ \\n\\n→\\n 并段不算失败", v1["ok"] is True, str(v1["problems"]))
+    check("③ 并段写进 notes 当证据",
+          any("并段" in n for n in verify_caption(flat, exp3)["notes"]),
+          str(verify_caption(flat, exp3)["notes"]))
+    v2 = verify_caption(flat, exp3)
+    check("③ 整段并平（0 换行）也不算失败", v2["ok"] is True, str(v2["problems"]))
+    v3 = verify_caption(exp3.replace("十亿", "百亿"), exp3)
+    check("③ 真内容差异仍然拦", v3["ok"] is False, str(v3["problems"])[:60])
+    check("③ 差异信息带归一化后长度", "归一化后长度" in str(v3["problems"]), str(v3["problems"])[:60])
+
+    check("③ _caption_matches 对 1 字换行差放行", _caption_matches(merged, exp3),
+          f"{len(merged)} vs {len(exp3)}")
+    check("③ 少一个汉字仍然拦", not _caption_matches(exp3.replace("提醒", "提"), exp3))
+
+    # DOM 判据：ok 只认内容，段数只作证据（改回 && lines 就是老 bug 复发）
+    dom_src = (PROJ / "src/providers/douyin_form.py").read_text(encoding="utf-8")
+    check("③ _dom_ok 的 ok 不再包含段数条件", "ok: gotNorm === want," in dom_src
+          and "ok: gotNorm === want && lines" not in dom_src)
+    check("③ _dom_ok 单独给出 layoutOk/merged 证据", "layoutOk:" in dom_src and "merged:" in dom_src)
+
     print(f"\nPASS {PASS} 项" + (f"｜FAIL {len(FAIL)}: {FAIL}" if FAIL else "｜0 项失败"))
     return 1 if FAIL else 0
 

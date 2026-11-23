@@ -58,20 +58,31 @@ def main() -> int:
     r2 = verify_caption(new_expected, new_expected)
     print(f"  ok={r2['ok']} 换行={r2['newlines']} 零宽={r2['zw']} NBSP={r2['nbsp']}")
 
-    print("\n=== ③ 反向用例：如果 insert_text 仍然吞换行，校验器要能拦住 ===")
+    # 2026-11-23 口径变更（第三次复发后定案）：
+    # 吞换行 / 夹零宽 / 夹 NBSP 都是平台编辑器的排版行为，**内容一致就不拦发布**，
+    # 只记证据。真正该拦的是「内容不一致」（丢字、改写、乱序）。
+    print("\n=== ③ 吞换行：内容一致 → 现在放行（只记 notes）===")
     flat = new_expected.replace("\n\n", " ")
     r3 = verify_caption(flat, new_expected)
-    print(f"  ok={r3['ok']}（期望 False）")
+    print(f"  ok={r3['ok']}（期望 True） notes={r3['notes']}")
     for p in r3["problems"]:
         print("   ✗", p)
 
-    print("\n=== ④ 反向用例：夹带零宽字符要能拦住 ===")
+    print("\n=== ④ 夹零宽/NBSP：内容一致 → 现在放行（只记 notes）===")
     dirty = new_expected.replace("#英伟达", "\u200b\xa0#英伟达\xa0")
     r4 = verify_caption(dirty, new_expected)
-    print(f"  ok={r4['ok']}（期望 False） 零宽={r4['zw']} NBSP={r4['nbsp']}")
+    print(f"  ok={r4['ok']}（期望 True） 零宽={r4['zw']} NBSP={r4['nbsp']} notes={r4['notes']}")
 
-    good = r1["ok"] is False and r2["ok"] is True and r3["ok"] is False and r4["ok"] is False
-    print(f"\nDRY RUN {'OK' if good else 'FAIL'}（检测器能拦住平台当前的乱排版）")
+    print("\n=== ⑤ 真内容差异：必须拦 ===")
+    lost = new_expected.replace("即时生效", "生效")
+    r5 = verify_caption(lost, new_expected)
+    print(f"  ok={r5['ok']}（期望 False）")
+    for p in r5["problems"]:
+        print("   ✗", p)
+
+    good = (r1["ok"] is False and r2["ok"] is True and r3["ok"] is True
+            and r4["ok"] is True and r5["ok"] is False)
+    print(f"\nDRY RUN {'OK' if good else 'FAIL'}（内容保真硬拦 / 平台排版行为放行）")
     return 0 if good else 1
 
 

@@ -56,14 +56,17 @@ def _caption_matches(actual: str, expected: str) -> bool:
     if a == e:
         return True
 
-    # 2026-11-22 假阴性：抖音会把正文里的 `\n\n` 吞掉（段落换行折叠），
-    # 内容一字不差、数字全在，但长度 253 vs 257 → 旧判据直接 CAPTION_MISMATCH，
-    # 片子白跑一趟。所以**先按「去全部空白」比内容**，一致即放行。
-    a_ns, e_ns = re.sub(r"\s+", "", a), re.sub(r"\s+", "", e)
+    # 2026-11-22 假阴性 + 2026-11-23 第三次复发：
+    # 抖音会把正文里的 `\n\n` 吞掉/并段，内容一字不差、数字全在，但原始长度 237 vs 238
+    # → 只要拿「原始长度/原始字符串」参与判定，就必然误删片子。
+    # 所以**先按去空白后的内容比**（口径复用 douyin_caption.normalize，全仓唯一实现），
+    # 长度只在归一化之后才有意义。
+    from src.utils.douyin_caption import normalize as _norm_content
+    a_ns, e_ns = _norm_content(a), _norm_content(e)
     if a_ns == e_ns:
         if a != e:
-            logger.info("CAPTION_WS_DIFF: 仅空白差异（平台折叠换行），内容一致放行 len=%d→%d",
-                        len(e), len(a))
+            logger.info("CAPTION_WS_DIFF: 仅空白/换行差异（平台并段），内容一致放行 "
+                        "raw=%d→%d norm=%d", len(e), len(a), len(e_ns))
         return True
 
     a2, e2 = _strip_tail_noise(a), _strip_tail_noise(e)
