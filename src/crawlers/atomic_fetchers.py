@@ -734,7 +734,46 @@ def fetch_arxiv_ai_papers(
                 })
     except Exception as e:
         print(f"[Warning: arXiv fetch failed]: {e}", file=sys.stderr)
+
+    # 兜底：API 429/超时时改走 arXiv RSS（不同端点，实测 API 被封时 RSS 仍可用）
+    if not items:
+        items = _fetch_arxiv_rss(categories, limit, timeout_sec)
     return items
+
+
+def _fetch_arxiv_rss(categories: List[str], limit: int, timeout_sec: float) -> List[Dict[str, Any]]:
+    """arXiv RSS 兜底（http://export.arxiv.org/rss/cs.AI）。"""
+    items: List[Dict[str, Any]] = []
+    for cat in categories:
+        url = f"http://export.arxiv.org/rss/{cat}"
+        try:
+            entries = _parse_feed_items(_blog_get(url, timeout_sec), max(limit * 3, 6))
+        except Exception as exc:  # noqa: BLE001 — 兜底失败只告警
+            print(f"[Warning: arXiv RSS {cat} failed]: {exc}", file=sys.stderr)
+            continue
+        for e in entries:
+            raw_id = str(e.get("url") or "")
+            clean_id = raw_id.rstrip("/").split("/")[-1]
+            if not clean_id:
+                continue
+            zh_title = translate_to_zh(e["title"])
+            zh_desc = translate_to_zh(_strip_md_noise(e.get("summary") or "")[:300])
+            items.append({
+                "title": f"学术预印: {zh_title}",
+                "desc": shape_desc(zh_desc or zh_title),
+                "url": raw_id,
+                "source": "arxiv",
+                "author": "arXiv",
+                "published_at": (e.get("date") or "")[:31],
+                "badge": "arXiv · 学术",
+                "unique_id": f"arxiv_{clean_id}",
+                "raw": {"title": e["title"], "summary": e.get("summary") or "",
+                        "arxiv_id": clean_id},
+            })
+        if len(items) >= limit:
+            break
+    print(f"[source] arXiv RSS 兜底 → {len(items)} 条", file=sys.stderr)
+    return items[:limit]
 
 # ─────────────────────────────────────────────────────────────
 # 6. Techmeme 硅谷产业与前沿技术突发原子抓取函数
@@ -969,13 +1008,29 @@ def fetch_twitter_x_tech(
 # 目的：Claude 5.2 这类官方公告能结构性进入速报，而非只靠 X 转发
 # ---------------------------------------------------------------------------
 
+# 第一层：公司/实验室官方（可当事实陈述）。value 是 URL 列表，按顺序兜底重试。
 OFFICIAL_FEEDS = [
-    ("openai", "OpenAI 官方", "https://openai.com/news/rss.xml"),
-    ("deepmind", "DeepMind 官方", "https://deepmind.google/blog/rss.xml"),
+    ("openai", "OpenAI 官方", ["https://openai.com/news/rss.xml", "https://openai.com/index/rss.xml"]),
+    ("deepmind", "DeepMind 官方", ["https://deepmind.google/blog/rss.xml"]),
+    ("googleai", "Google AI 官方", ["https://blog.google/technology/ai/rss/"]),
+    ("metaai", "Meta AI 官方", ["https://ai.meta.com/blog/rss/"]),
+    ("msr", "微软研究院", ["https://www.microsoft.com/en-us/research/feed/"]),
+    ("nvidia", "NVIDIA 新闻", ["https://nvidianews.nvidia.com/rss"]),
+    ("huggingface", "Hugging Face 官方", ["https://huggingface.co/blog/feed.xml"]),
 ]
 OFFICIAL_HTML = [
     ("anthropic", "Anthropic 官方", "https://www.anthropic.com/news"),
 ]
+# 第二层：具名权威媒体（credibility=media，不进「官方」位）
+MEDIA_FEEDS = [
+    ("reuters", "Reuters 科技", ["https://www.reuters.com/technology/rss"]),
+    ("arstechnica", "Ars Technica", ["https://feeds.arstechnica.com/arstechnica/technology-lab"]),
+    ("verge", "The Verge AI", ["https://www.theverge.com/rss/ai-artificial-intelligence/index.xml"]),
+    ("ieee", "IEEE Spectrum", ["https://spectrum.ieee.org/feeds/feed.rss"]),
+    ("electrek", "Electrek", ["https://electrek.co/feed/"]),
+]
+# 源健康度（R4）：name → {"count": n, "reason": "" | "timeout" | "empty" | "parse_error"}
+LAST_SOURCE_HEALTH: Dict[str, Dict[str, Any]] = {}
 _UA_BLOG = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
@@ -1053,70 +1108,123 @@ def _parse_anthropic_html(html_text: str, limit: int) -> List[Dict[str, Any]]:
     return out
 
 
+def _fetch_one_feed(key: str, label: str, urls, parser, limit: int, timeout_sec: float,
+                    max_days: Optional[int], badge: str) -> List[Dict[str, Any]]:
+    """抓单个源（多 URL 兜底），失败把原因写进 LAST_SOURCE_HEALTH（R4：不许静默）。"""
+    global LAST_SOURCE_HEALTH
+    entries: List[Dict[str, Any]] = []
+    reason = "empty"
+    for url in (urls if isinstance(urls, (list, tuple)) else [urls]):
+        try:
+            text = _blog_get(url, timeout_sec)
+        except Exception as exc:  # noqa: BLE001 — 单源失败只记账，不影响其他源
+            low = str(exc).lower()
+            reason = "timeout" if ("timed out" in low or "timeout" in low) else f"fetch_error:{type(exc).__name__}"
+            continue
+        try:
+            entries = parser(text, max(limit * 3, 6))
+        except Exception as exc:  # noqa: BLE001
+            reason = f"parse_error:{type(exc).__name__}"
+            entries = []
+            continue
+        if entries:
+            break
+
+    now = datetime.datetime.now()
+    out: List[Dict[str, Any]] = []
+    for e in entries:
+        dt = None
+        if e.get("date"):
+            try:
+                dt = parsedate_to_datetime_safe(e["date"])
+            except Exception:  # noqa: BLE001 — 日期坏了不该丢掉这条
+                dt = None
+        if max_days is not None and dt is not None and (now - dt).days > max_days:
+            continue
+        desc = (shape_desc(e.get("title", ""), [e.get("summary", "")])
+                if e.get("summary") else e.get("title", ""))
+        out.append({
+            "title": e["title"],
+            "desc": desc,
+            "url": e["url"],
+            "source": key,
+            "badge": badge,
+            "published_at": e.get("date") or "",
+            "formatted_cst": e.get("date") or "官方发布",
+            "unique_id": f"{key}_{hashlib.md5(e['url'].encode()).hexdigest()[:12]}",
+        })
+
+    LAST_SOURCE_HEALTH[key] = {"label": label, "count": len(out),
+                               "reason": "" if out else reason}
+    print(f"[source] {label} → {len(out)} 条" + ("" if out else f"（原因：{reason}）"),
+          file=sys.stderr)
+    return out
+
+
+def _dispatch_feeds(feeds, parser, limit: int, timeout_sec: float,
+                    max_days: Optional[int], badge_fmt: str) -> List[Dict[str, Any]]:
+    """并发抓多个源（R5：总预算 ≤45s，任一源超时不拖累其他源）。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    items: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(feeds)))) as pool:
+        futs = [pool.submit(_fetch_one_feed, key, label, urls, parser,
+                            limit, timeout_sec, max_days, badge_fmt.format(label=label))
+                for key, label, urls in feeds]
+        for fut in as_completed(futs):
+            try:
+                items.extend(fut.result() or [])
+            except Exception as exc:  # noqa: BLE001 — 兜底，绝不中断整轮
+                print(f"[WARN: 官方/媒体源并发任务异常: {type(exc).__name__}: {exc}]", file=sys.stderr)
+    return items
+
+
 def fetch_official_blog_posts(limit: int = 4, timeout_sec: float = 25.0,
                               max_days: int = 7) -> List[Dict[str, Any]]:
-    """抓取官方厂商博客（OpenAI / DeepMind RSS + Anthropic HTML）
+    """抓取官方厂商博客（7 个 RSS + Anthropic HTML），并发执行且每源独立失败。
 
-    返回统一结构：title/desc/url/source/badge/published_at/unique_id
-    单个源失败只告警不中断，绝不影响其他信源。
+    R1：官方第一层补齐；R4：抓空必须打印 `[source] X → 0 条（原因）`；
+    R5：并发抓取，单源超时不拖累其他源。
     """
-    items: List[Dict[str, Any]] = []
-    now = datetime.datetime.now()
-
-    for key, label, url in OFFICIAL_FEEDS:
-        try:
-            entries = _parse_feed_items(_blog_get(url, timeout_sec), limit * 3)
-        except Exception as exc:
-            print(f"[WARN: 官方博客 {label} 抓取失败: {exc}]", file=sys.stderr)
-            continue
-        for e in entries:
-            dt = None
-            if e.get("date"):
-                try:
-                    dt = parsedate_to_datetime_safe(e["date"])
-                except Exception:
-                    dt = None
-            if dt is not None and (now - dt).days > max_days:
-                continue
-            desc = shape_desc(e.get("title", ""), [e.get("summary", "")]) if e.get("summary") else e.get("title", "")
-            items.append({
-                "title": e["title"],
-                "desc": desc,
-                "url": e["url"],
-                "source": key,
-                "badge": f"📢 {label}",
-                "published_at": e.get("date") or "",
-                "formatted_cst": e.get("date") or "官方发布",
-                "unique_id": f"{key}_{hashlib.md5(e['url'].encode()).hexdigest()[:12]}",
-            })
-
-    for key, label, url in OFFICIAL_HTML:
-        try:
-            entries = _parse_anthropic_html(_blog_get(url, timeout_sec), limit * 3)
-        except Exception as exc:
-            print(f"[WARN: 官方博客 {label} 抓取失败: {exc}]", file=sys.stderr)
-            continue
-        for e in entries:
-            items.append({
-                "title": e["title"],
-                "desc": e.get("summary") or e["title"],
-                "url": e["url"],
-                "source": key,
-                "badge": f"📢 {label}",
-                "published_at": "",
-                "formatted_cst": "官方发布",
-                "unique_id": f"{key}_{hashlib.md5(e['url'].encode()).hexdigest()[:12]}",
-            })
+    items = _dispatch_feeds(OFFICIAL_FEEDS, _parse_feed_items, limit, timeout_sec,
+                            max_days, "📢 {label}")
+    items += _dispatch_feeds(OFFICIAL_HTML, _parse_anthropic_html, limit, timeout_sec,
+                             None, "📢 {label}")
 
     if not items:
-        print("[WARN: 官方博客通道本轮 0 条 —— 三个源均失败或全部超期]", file=sys.stderr)
+        print("[WARN: 官方博客通道本轮 0 条 —— 各源均已失败或全部超期]", file=sys.stderr)
         return []
 
-    # 按来源轮转交错，避免单一源（OpenAI 条目多）挤掉 DeepMind/Anthropic
+    # 按来源轮转交错，避免单一源（OpenAI 条目多）挤掉其他厂商
     buckets: Dict[str, List[Dict[str, Any]]] = {}
     for it in items:
         buckets.setdefault(str(it.get("source")), []).append(it)
     order = [k for k, _, _ in OFFICIAL_FEEDS] + [k for k, _, _ in OFFICIAL_HTML]
+    merged: List[Dict[str, Any]] = []
+    while len(merged) < limit and any(buckets.get(k) for k in order):
+        for k in order:
+            if buckets.get(k):
+                merged.append(buckets[k].pop(0))
+                if len(merged) >= limit:
+                    break
+    return merged
+
+
+def fetch_media_news(limit: int = 3, timeout_sec: float = 20.0,
+                     max_days: Optional[int] = 3) -> List[Dict[str, Any]]:
+    """R2 第二层：具名权威媒体（Reuters / Ars / Verge / IEEE / Electrek）。
+
+    条目标记 `credibility=media`，由编排层打标；这里只保证来源与结构。
+    """
+    items = _dispatch_feeds(MEDIA_FEEDS, _parse_feed_items, limit, timeout_sec,
+                            max_days, "📰 {label}")
+    if not items:
+        print("[WARN: 媒体层本轮 0 条]", file=sys.stderr)
+        return []
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for it in items:
+        buckets.setdefault(str(it.get("source")), []).append(it)
+    order = [k for k, _, _ in MEDIA_FEEDS]
     merged: List[Dict[str, Any]] = []
     while len(merged) < limit and any(buckets.get(k) for k in order):
         for k in order:

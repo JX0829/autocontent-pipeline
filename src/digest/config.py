@@ -18,7 +18,7 @@ DEFAULT_CONFIG_PATH = PROJ / "config" / "trends.yaml"
 # 小品（速报使用方）的资产目录：默认仍指这里，换机器要改 config/trends.yaml
 XIAO_PIN_DATA = Path("/Users/a1/Downloads/workspace/team/agents_context/xiao-pin/data")
 
-KNOWN_SOURCES = ("blog", "x", "hf", "arxiv", "github", "reddit")
+KNOWN_SOURCES = ("blog", "media", "x", "hf", "arxiv", "github", "reddit")
 
 # 迁移前行为：4 板块 9 条、48h 窗口、顺延补齐、X 只用 fetcher 默认查询
 LEGACY_SECTIONS: List[Dict[str, Any]] = [

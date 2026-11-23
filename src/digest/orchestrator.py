@@ -22,6 +22,7 @@ from src.crawlers.atomic_fetchers import (
     fetch_arxiv_ai_papers,
     fetch_github_trending,
     fetch_huggingface_daily_papers,
+    fetch_media_news,
     fetch_official_blog_posts,
     fetch_reddit_ai_hot,
     fetch_twitter_x_tech,
@@ -29,6 +30,7 @@ from src.crawlers.atomic_fetchers import (
 )
 
 from . import config as digest_config
+from . import credibility
 
 TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
 logger = logging.getLogger(__name__)
@@ -37,6 +39,7 @@ PAPER_SOURCES = ("hf", "arxiv")
 # 信源 → 抓取函数。签名不同，统一在这里适配，编排层只见 (limit, timeout_sec)。
 FETCHERS: Dict[str, Callable[..., List[Dict[str, Any]]]] = {
     "blog": lambda limit, timeout_sec, **_: fetch_official_blog_posts(limit=limit, timeout_sec=timeout_sec),
+    "media": lambda limit, timeout_sec, **_: fetch_media_news(limit=limit, timeout_sec=timeout_sec),
     "x": lambda limit, timeout_sec, query=None, **_: (
         fetch_twitter_x_tech(query=query, limit=limit, timeout_sec=timeout_sec)
         if query
@@ -264,13 +267,18 @@ def fetch_x_pool(xcfg: Dict[str, Any], fallback_limit: int = 8) -> List[Dict[str
 
 # ── 板块 ────────────────────────────────────────────────────────
 def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, Any],
-                     now_cst: datetime.datetime) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """按板块配置抓取 + 过滤，返回 (条目, 告警)。"""
+                     now_cst: datetime.datetime) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+    """按板块配置抓取 + 过滤，返回 (条目, 告警, 线索池条目)。
+
+    R7：rumor 一律不进正文，沉到线索池；官方位为空时**不准用 rumor 补位**（R9）。
+    """
     notes: List[str] = []
     total = int(sec["total"])
     used = 0
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     pool: List[Dict[str, Any]] = []
+    rumors: List[Dict[str, Any]] = []
+    official_sources = [s["name"] for s in sec["sources"] if s["name"] in ("blog", "media")]
 
     for src in sec["sources"]:
         name = src["name"]
@@ -278,6 +286,10 @@ def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, A
             continue
         count = src.get("count", None)
         want = (total - used) if count is None else int(count)
+        # 合并池：多取 2 条当备胎 —— 跨源同实体去重会把唯一条目（rd_1 与 gh_high 同仓库）
+        # 整条丢掉，不预取备胎时该板块会莫名少一条
+        if sec.get("merge"):
+            want += 2
         if want <= 0:
             continue
         try:
@@ -297,6 +309,21 @@ def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, A
                                   max_days=src.get("max_days"),
                                   now_cst=now_cst,
                                   fill_gap=bool(cfg.get("fill_gap", True)))
+
+        # 第三处 R6/R7：打可信度档位；rumor 不进正文，沉线索池
+        if credibility.enabled():
+            keep: List[Dict[str, Any]] = []
+            for it in picked:
+                tier = credibility.assign(it)
+                if credibility.is_credible(tier):
+                    keep.append(it)
+                else:
+                    it["credibility"] = tier
+                    rumors.append(it)
+                    # 注意：告警里**不写标题**，否则 rumor 文案会从告警行漏进正文
+                    notes.append(f"{name} 源 1 条属 {tier}，已沉到线索池（共 {len(rumors)} 条）")
+            picked = keep
+
         grouped[name] = picked
         pool.extend(picked)
         used += len(picked)
@@ -320,11 +347,18 @@ def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, A
     else:
         pool = pool[:total]
 
-    return pool, notes
+    # R9：官方位为空时明确告警，且**不允许 rumor 补位**（上面已把 rumor 抽走）
+    if credibility.enabled() and official_sources:
+        if not any(it.get("credibility") == "official" for it in pool):
+            notes.append("本期官方源为空（OpenAI/Anthropic/DeepMind 等），首条可能为媒体或论文")
+
+    return pool, notes, rumors
 
 
 def render_digest(sections_out: List[Tuple[Dict[str, Any], List[Dict[str, Any]], List[str]]],
-                  now_cst: datetime.datetime) -> Tuple[str, Dict[str, Any]]:
+                  now_cst: datetime.datetime,
+                  rumors: Optional[List[Dict[str, Any]]] = None,
+                  health_warnings: Optional[List[str]] = None) -> Tuple[str, Dict[str, Any]]:
     date_str = now_cst.strftime("%Y-%m-%d %H:%M (UTC+8)")
     lines = [f"# 🚀 【全网前沿 AI 实时技术与热点综合速报】({date_str})\n"]
     snapshot: Dict[str, Any] = {}
@@ -347,9 +381,67 @@ def render_digest(sections_out: List[Tuple[Dict[str, Any], List[Dict[str, Any]],
             lines.append(f"- **发布时间**: `{it.get('formatted_cst', '今日实时 (UTC+8)')}`")
             lines.append(f"- **原文链接**: [{sec.get('link_label', '查看原文')}]({it['url']})\n")
             idx += 1
+
+    # R7：线索池（未核实）—— **不带编号**，避免被「回复编号制片」直接选中
+    if rumors:
+        lines.append("### 🕵️ 线索池（未核实 · 不建议直接做片）")
+        for i, it in enumerate(rumors, start=1):
+            snapshot[f"线索{i}"] = {**it, "credibility": "rumor"}
+            src = str(it.get("source") or "X")
+            when = str(it.get("formatted_cst") or "今日实时 (UTC+8)")
+            hint = it.get("verify_hint") or "建议核实官方博客/新闻室"
+            zh_title = translate_to_zh(it.get("title", ""))
+            # 不带编号：避免被「回复编号制片」直接选中（R7）
+            lines.append(f"· {zh_title}（{src} · {when}）→ {hint}")
+        lines.append("")
+
+    # R4：连续 3 轮抓空的源
+    for w in (health_warnings or []):
+        lines.append(f"⚠️ {w}")
+    if health_warnings:
+        lines.append("")
+
     lines.append("───────────────────────────────")
     lines.append("🎬 **一键制片**：直接在群聊中回复对应编号（如 `3` 或 `做3`），即可立刻自动锁定该 AI 热点生成短视频！")
     return "\n".join(lines), snapshot
+
+
+def _health_state_path(cfg: Dict[str, Any]) -> Path:
+    p = cfg.get("paths", {}).get("source_health_file")
+    if p:
+        return Path(p)
+    return Path(cfg["paths"]["snapshot_file"]).with_name("source_health.json")
+
+
+def _update_source_health(health: Dict[str, Any], state_path: Path,
+                          writing: bool = True) -> List[str]:
+    """R4：连续 3 轮为空的源 → 速报末尾「⚠️ 源异常：xxx」。"""
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        state = {}
+
+    warnings: List[str] = []
+    for name, info in (health or {}).items():
+        rec: Dict[str, Any] = state.get(name) or {"empty_streak": 0}
+        if info.get("count", 0) > 0:
+            rec["empty_streak"] = 0
+        else:
+            rec["empty_streak"] = int(rec.get("empty_streak", 0)) + 1
+            if rec["empty_streak"] >= 3:
+                warnings.append(f"源异常：{info.get('label') or name}（连续 {rec['empty_streak']} 轮 0 条，"
+                                f"原因 {info.get('reason') or 'unknown'}）")
+        rec["reason"] = info.get("reason") or ""
+        rec["updated"] = datetime.datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M")
+        state[name] = rec
+
+    if writing:
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            _warn(f"源健康度落盘失败：{exc}")
+    return warnings
 
 
 def build_unified_hotspot_digest(cfg: Optional[Dict[str, Any]] = None,
@@ -370,8 +462,9 @@ def build_unified_hotspot_digest(cfg: Optional[Dict[str, Any]] = None,
     seen = load_seen_trends(seen_path)
 
     sections_out = []
+    all_rumors: List[Dict[str, Any]] = []
     for sec in cfg["sections"]:
-        items, notes = _collect_section(sec, cfg, seen, now_cst)
+        items, notes, rumors = _collect_section(sec, cfg, seen, now_cst)
         if not cfg.get("papers", True) and not any(s["name"] not in PAPER_SOURCES for s in sec["sources"]):
             _warn(f"板块「{sec['id']}」只有论文源，papers=off 时整块跳过")
             continue
@@ -379,9 +472,22 @@ def build_unified_hotspot_digest(cfg: Optional[Dict[str, Any]] = None,
             uid = str(it.get("unique_id") or it.get("url") or "")
             if uid:
                 mark_item_as_seen(seen, uid, it.get("title", ""))
+        # 线索池：去重 + 上限 5 条；**不**写去重库（未核实，下轮还可以再提）
+        for it in rumors:
+            uid = str(it.get("unique_id") or it.get("url") or "")
+            if uid and any(str(r.get("unique_id") or r.get("url") or "") == uid for r in all_rumors):
+                continue
+            all_rumors.append(it)
         sections_out.append((sec, items, notes))
 
-    text, snapshot = render_digest(sections_out, now_cst)
+    # R4：源健康度（官方 + 媒体层的抓空）
+    from src.crawlers.atomic_fetchers import LAST_SOURCE_HEALTH
+    health_warnings = _update_source_health(LAST_SOURCE_HEALTH, _health_state_path(cfg),
+                                            writing=writing)
+
+    text, snapshot = render_digest(sections_out, now_cst,
+                                   rumors=all_rumors[:5],
+                                   health_warnings=health_warnings)
     if writing:
         save_seen_trends(seen, seen_path, float(cfg["dedupe_window_days"]))
         save_digest_snapshot(snapshot, snap_path)
