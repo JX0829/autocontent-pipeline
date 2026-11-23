@@ -261,6 +261,33 @@ def exec_expand_script(ctx: StepContext) -> dict[str, str]:
         final["video_desc"] = _mb
         final["video_desc_source"] = "material.body"
 
+    # ---- 早闸门（2026-11-23）：分镜二次创作 + 专名保真，在 expand 步就判 ----
+    # 以前 creator_take 门禁只在 TTS 步（_prepare_props）跑：生成「史上最强」这种绝对化词，
+    # 要白跑 expand + TTS ~10 分钟才 raise。现在提前到落盘前，失败成本 ≈ 一次 LLM 调用。
+    _tpl_id = str(final.get("template_id") or man.get("template_id") or "")
+    _literary = (_tpl_id in ("textbook_story", "ink_story")
+                 or str(man.get("content_type") or "") in ("textbook_story", "ink_story")
+                 or bool(man.get("textbook")))
+    if _literary:
+        print("      · 早闸门 SKIP：文学类模板（textbook/ink）不适用新闻锐评与专名保真口径")
+    else:
+        from src.utils.creator_take_guard import check_creator_takes
+        from src.utils.material_terms import check_terms
+        from src.utils.material_terms import report as terms_report
+        _scenes = final.get("scenes") or []
+        _gate_errors = check_creator_takes(_scenes, final.get("fact_summary_150", ""))
+        _gate_errors += check_terms(man, _scenes)
+        _terms = terms_report(man, _scenes)
+        _write_json(ctx.out("script_gate.json"), {"errors": _gate_errors, "terms": _terms})
+        print(f"      · 早闸门：专名保真 {_terms['hits']} 命中 / 共 {len(_terms['terms'])}"
+              f"（coverage={_terms['coverage']}）")
+        if _gate_errors:
+            if os.environ.get("ALLOW_LEGACY_NO_TAKE") == "1":
+                print("      · WARN 早闸门被 ALLOW_LEGACY_NO_TAKE=1 绕过（仅限历史 run 重渲染）")
+            else:
+                raise ExecutorError("脚本早闸门未通过（expand 步即拦，未进 TTS/渲染）:\n  "
+                                    + "\n  ".join(_gate_errors))
+
     out = _write_json(ctx.out("draft_script.json"), final)
     return {"draft_script": str(out), "material_binding": str(ctx.out("material_binding.json"))}
 

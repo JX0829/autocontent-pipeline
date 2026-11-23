@@ -75,7 +75,26 @@ SYSTEM_PROMPT = """你是一名资深科技短视频架构师与极客爆款创�
 10. tags: 4~6 个精准科技话题标签列表
 11. target_account_type: "tech"
 
+<<BANNED_WORDS_BLOCK>>
+
+图中名词保真（2026-11-23 用户口径）：
+- 物料里出现的英文模型名/工具名/公司名（如 Inkling、MiniMax、vLLM、Claude、LoRA）
+  必须**至少有一个出现在分镜旁白（segment_narration）里**，不许全部换成「这个模型」「该工具」。
+  观众要靠这个名字判断你在讲什么东西。
+
 你必须只输出纯 JSON 字符串，严禁包含任何 Markdown 格式标记（如 ```json ）。"""
+
+
+def _inject_banned_block(prompt: str) -> str:
+    """把违禁词清单注入 system prompt（与发布前门禁共用同一份词表）。"""
+    try:
+        from src.utils.banned_words import prompt_block
+        return prompt.replace("<<BANNED_WORDS_BLOCK>>", prompt_block())
+    except Exception:                      # 词表不可用时不让 prompt 构造失败
+        return prompt.replace("<<BANNED_WORDS_BLOCK>>", "")
+
+
+SYSTEM_PROMPT = _inject_banned_block(SYSTEM_PROMPT)
 
 
 # ---------------------------------------------------------------- 课文故事（textbook_story）
@@ -517,6 +536,13 @@ def pick_and_convert_hotspot(news_text: str = "", task_id: str = None,
         # 2026-11-22 用户口径：正文原样下发 —— LLM 写的 video_desc 会把物料里的
         # `+26%` / `-32.7%` 改写口语化（「涨了三成多」），所以这里直接用
         # **物料 body 原文**覆盖，并记一条日志便于核对。
+        # 2026-11-23：生成期就过滤违禁/绝对化词（词表与发布前门禁共用 banned_words）。
+        # 历史事故：creator_take 生成「史上最强」，被自家门禁拦 → expand + TTS 全跑完才报错。
+        from src.utils.banned_words import scrub_takes
+        _scrub_log = scrub_takes(result.get("scenes") or [])
+        for line in _scrub_log:
+            logger.info("CREATOR_TAKE_SCRUBBED: %s", line)
+
         if material and str(material.get("body") or "").strip():
             from src.utils.video_desc import material_body_desc
             _desc = material_body_desc(material)
