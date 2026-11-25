@@ -62,6 +62,50 @@ def _publish_targets() -> list[dict[str, Any]]:
 PROJ = Path(__file__).resolve().parent.parent.parent
 DECISION_DIR = PROJ / "data" / "approvals"
 
+
+def _git_common_root(start: Path | None = None) -> Path | None:
+    """主仓库根（worktree 共用同一个 data/）。
+
+    2026-11-25 事故：发布跑在 `git worktree`（/private/tmp/wt-*）里，而点卡片的
+    进程跑在主 checkout —— 两边各自 `PROJ/data/approvals`，写入方写主仓库、
+    等待方轮询 worktree，于是「人明明点了批准」却 600s 超时判 reject，
+    同一条内容被迫二次审批（今天吃掉 3 次审批，dcs-power-1 / glm54-1 / claude-ipo-2）。
+    """
+    import subprocess
+    try:
+        out = subprocess.run(["git", "rev-parse", "--git-common-dir"],
+                             cwd=str(start or PROJ), capture_output=True, text=True, timeout=10)
+        if out.returncode != 0 or not out.stdout.strip():
+            return None
+        common = Path(out.stdout.strip())
+        if not common.is_absolute():
+            common = (Path(start or PROJ) / common).resolve()
+        # common 是 <repo>/.git 目录本身（或 .git 文件所在目录）
+        return common.parent if common.name == ".git" else common.parent
+    except Exception:  # noqa: BLE001 — 拿不到就当没有
+        return None
+
+
+def decision_dirs() -> list[Path]:
+    """裁决文件的所有合法位置（按优先级）：env → 主仓库 → 当前 checkout。"""
+    seen: list[Path] = []
+    cands: list[Path] = []
+    env = os.environ.get("AUTOCONTENT_DATA_DIR")
+    if env:
+        cands.append(Path(env).expanduser().resolve() / "approvals")
+    common = _git_common_root()
+    if common:
+        cands.append(common / "data" / "approvals")
+    cands.append(DECISION_DIR)
+    for c in cands:
+        try:
+            c = c.resolve()
+        except OSError:
+            pass
+        if c not in seen:
+            seen.append(c)
+    return seen
+
 APPROVE_WORDS = {"approve", "a", "y", "yes", "通过", "同意", "批准", "ok", "okay"}
 REJECT_WORDS = {"reject", "r", "n", "no", "拒绝", "驳回", "不通过", "取消"}
 
@@ -117,7 +161,27 @@ def update_card_status(run_id: str, header_text: str, header_template: str = "bl
 
 
 def _decision_path(run_id: str) -> Path:
-    return DECISION_DIR / f"{run_id}.json"
+    """写入口径：优先 env 指定的 data 目录，否则主仓库（worktree 也写到主仓库）。"""
+    dirs = decision_dirs()
+    return (dirs[0] if dirs else DECISION_DIR) / f"{run_id}.json"
+
+
+def read_decision_files(run_id: str) -> dict[str, Any] | None:
+    """在所有候选目录里找裁决文件，返回 {decision, by, at, path}；都没有返回 None。"""
+    for d in decision_dirs():
+        p = d / f"{run_id}.json"
+        if not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        decision = str(data.get("decision") or "").lower()
+        if decision in ("approve", "reject"):
+            return {"decision": decision, "by": data.get("by", "?"),
+                    "at": data.get("at"), "path": str(p),
+                    "evidence_msg_id": data.get("evidence_msg_id")}
+    return None
 
 
 def _allowed_users() -> set[str]:
@@ -382,19 +446,28 @@ def _wait_decision(svc, dp: Path, msg_id, chat_id: str, since_ms: int,
                    deadline: float, timeout: int = 0) -> dict[str, Any]:
     """等裁决：卡片文件 → 群回复，先到先得。"""
     last_scan = 0.0
+    run_id = dp.stem
+    dirs = decision_dirs()
+
+    def _file_hit() -> dict[str, Any] | None:
+        """扫**所有候选目录**：worktree 跑的流水线也能读到主仓库里写下的裁决。"""
+        hit = read_decision_files(run_id)
+        if not hit:
+            return None
+        if Path(hit["path"]) != dp:
+            print(f"  [approval] 裁决读自 {hit['path']}（当前 checkout 的 {dp} 不存在，"
+                  f"worktree 隔离已兜住）")
+        return {"decision": hit["decision"],
+                "decided_by": f"feishu_file:{hit['by']}",
+                "feishu_msg_id": msg_id,
+                "evidence_msg_id": hit.get("evidence_msg_id"),
+                "decision_path": hit["path"]}
+
     while time.time() < deadline:
         # 1) 裁决文件（辅助路径，立即可读）
-        if dp.exists():
-            try:
-                data = json.loads(dp.read_text(encoding="utf-8"))
-                decision = str(data.get("decision") or "").lower()
-                if decision in ("approve", "reject"):
-                    return {"decision": decision,
-                            "decided_by": f"feishu_file:{data.get('by', '?')}",
-                            "feishu_msg_id": msg_id,
-                            "evidence_msg_id": data.get("evidence_msg_id")}
-            except json.JSONDecodeError as e:
-                print(f"  [approval] 裁决文件格式非法，忽略并继续等待: {dp.name} ({e})")
+        hit_file = _file_hit()
+        if hit_file:
+            return hit_file
         # 2) 飞书回复扫描（主路径），每 3s 一次，避免打爆 API
         if chat_id and time.time() - last_scan >= 3:
             last_scan = time.time()
@@ -407,6 +480,13 @@ def _wait_decision(svc, dp: Path, msg_id, chat_id: str, since_ms: int,
                         "reply_text": hit["text"]}
         time.sleep(2)
 
+    # 到点前最后再扫一次目录（点击常常正好落在最后一次轮询之后）
+    hit_file = _file_hit()
+    if hit_file:
+        hit_file["late_by"] = round(time.time() - (deadline - (timeout or 0)), 1)
+        return hit_file
+
     return {"decision": "reject", "decided_by": "feishu_timeout",
             "reason": f"等待审批超时（{timeout or '?'}s），按拒绝处理",
-            "feishu_msg_id": msg_id}
+            "feishu_msg_id": msg_id,
+            "checked_dirs": [str(d) for d in dirs]}

@@ -18,6 +18,7 @@ import asyncio
 import json
 import hashlib
 import os
+import time
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -744,7 +745,22 @@ def exec_approval(ctx: StepContext) -> dict[str, str]:
     except Exception as exc:  # noqa: BLE001 — 渠道不可用必须变成步失败，不能裸抛到 runner
         raise ExecutorError(f"审批渠道不可用（mode={mode}）：{exc}") from exc
 
-    out = _write_json(ctx.out("approval.json"), result)
+    # 超时**不许覆盖**已经落地的 approve：今天三次审批就是这么被「吃掉」的 ——
+    # 人点了批准，等待方因 worktree 隔离没读到、600s 后写 reject，卡片翻红，
+    # 用户以为没批过只能再点一次。（路径已修，这里再加一道幂等保护）
+    _ap_path = ctx.out("approval.json")
+    if result.get("decided_by") == "feishu_timeout" and Path(_ap_path).exists():
+        try:
+            _prev = json.loads(Path(_ap_path).read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            _prev = {}
+        if str(_prev.get("decision") or "") == "approve":
+            result = {**_prev,
+                      "timeout_ignored_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                      "note": "本次等待超时，但已有 approve 记录，按已批准处理（不构成二次审批）"}
+            print("      · 审批：本次超时，但已有 approve 记录 → 不覆盖，按已批准处理")
+
+    out = _write_json(_ap_path, result)
     if result.get("decision") != "approve":
         raise ExecutorError(
             f"审批未通过（{result.get('decision')}，渠道={result.get('mode')}，"
@@ -871,22 +887,22 @@ def _adopt_late_decision(ctx: StepContext, ap_path: Path) -> None:
     只做「补记」，不伪造来源：decided_by 照抄裁决文件里的 by（card:...）。
     """
     try:
-        from src.approval.feishu import _decision_path
+        from src.approval.feishu import read_decision_files
 
-        dp = _decision_path(ctx.run_id)
-        if not dp.exists():
+        # 2026-11-25：改成**全候选目录**查找 —— worktree 跑的流水线也要能读到
+        # 主仓库 data/approvals 里写下的裁决（否则「人点了批准」只能靠 mtime 碰运气）。
+        hit = read_decision_files(ctx.run_id)
+        if not hit:
             return
+        dp = Path(hit["path"])
         if ap_path.exists() and dp.stat().st_mtime <= ap_path.stat().st_mtime:
             return
-        data = json.loads(dp.read_text(encoding="utf-8"))
-        decision = str(data.get("decision") or "").lower()
-        if decision not in ("approve", "reject"):
-            return
+        decision = hit["decision"]
         rec = {
             "decision": decision,
-            "decided_by": f"feishu_file:{data.get('by') or '?'}",
-            "feishu_msg_id": data.get("msg_id") or "",
-            "evidence_msg_id": data.get("evidence_msg_id") or "",
+            "decided_by": f"feishu_file:{hit.get('by') or '?'}",
+            "feishu_msg_id": "",
+            "evidence_msg_id": hit.get("evidence_msg_id") or "",
             "mode": "feishu",
             "reason": "补记：卡片裁决晚于审批步（审批步曾超时判 reject）",
             "adopted_from": str(dp),
