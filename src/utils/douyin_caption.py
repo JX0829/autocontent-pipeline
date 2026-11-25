@@ -144,32 +144,67 @@ def focus_caption_editor(page: Any) -> bool:
         return False
 
 
-def clear_caption_editor(page: Any, log: Optional[logging.Logger] = None) -> bool:
-    """清空描述编辑器：focus(JS) → 全选(JS Range) → Backspace(原生键)。
+def clear_caption_editor(page: Any, log: Optional[logging.Logger] = None,
+                         verify: bool = True) -> bool:
+    """清空描述编辑器：focus(JS) → 全选(JS Range / Meta+A) → Backspace(原生键) → **回读自证**。
 
     保留原生按键删除，是为了让 React 受控状态同步（直接改 innerHTML 会
     「回读正常但作品描述为空」，2026-11-15 踩过）。
+
+    2026-11-25（dcs-power-1）：真机取证发现清空**没生效但返回 True** →
+    insert_caption 的多策略重试把正文叠着写，回读一度出现 337 / 503 / 671 字
+    （正文重复 2~4 遍），最后回读里就多出段落断点/空白，被判 CAPTION_MISMATCH。
+    现在清完必须回读到空；三次仍不空就返回 False（由上层 fail-closed，不再静默叠加）。
     """
     lg = log or logging.getLogger(__name__)
-    if not focus_caption_editor(page):
-        lg.warning("清空描述：编辑器 focus 失败（可能还没渲染出来）")
-        return False
-    try:
-        page.evaluate(
-            """() => {
-              const ed = document.querySelector('div[contenteditable="true"]');
-              const r = document.createRange();
-              r.selectNodeContents(ed);
-              const sel = window.getSelection();
-              sel.removeAllRanges();
-              sel.addRange(r);
-            }""")
-        page.keyboard.press("Backspace")
-        return True
-    except Exception as exc:  # noqa: BLE001
-        lg.warning(f"清空描述失败：{type(exc).__name__}: {exc}")
-        return False
-
+    for attempt in range(3):
+        if not focus_caption_editor(page):
+            lg.warning("清空描述：编辑器 focus 失败（可能还没渲染出来）")
+            return False
+        try:
+            page.evaluate(
+                """() => {
+                  const ed = document.querySelector('div[contenteditable="true"]');
+                  if (!ed) return false;
+                  const r = document.createRange();
+                  r.selectNodeContents(ed);
+                  const sel = window.getSelection();
+                  sel.removeAllRanges();
+                  sel.addRange(r);
+                  return true;
+                }"""
+            )
+            page.keyboard.press("Backspace")
+            if attempt >= 1:                       # 第二、三轮补一次 ⌘A，覆盖 Range 选不中的情况
+                page.keyboard.press("Meta+a")
+                page.keyboard.press("Backspace")
+        except Exception as exc:  # noqa: BLE001
+            lg.warning(f"清空描述失败：{type(exc).__name__}: {exc}")
+            return False
+        if not verify:
+            return True
+        left = ""
+        try:
+            _raw = page.evaluate(
+                """() => {
+                  const ed = document.querySelector('div[contenteditable="true"]');
+                  if (!ed) return '';
+                  const w = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
+                  let out = '', n;
+                  while ((n = w.nextNode())) out += n.textContent || '';
+                  return out;
+                }"""
+            )
+            if not isinstance(_raw, str):      # 桩/异常返回非字符串 → 当作读不到
+                return True
+            left = _raw
+        except Exception:  # noqa: BLE001
+            return True                        # 读不到就不纠缠，交给回读判
+        if not left.strip().replace("\u200b", ""):
+            return True
+        lg.warning("清空描述未生效（残留 %d 字），重试 %d/3", len(left.strip()), attempt + 1)
+    lg.error("CAPTION_CLEAR_FAILED: 三次仍未清空，拒绝在脏编辑器上继续写（避免正文重复）")
+    return False
 
 def insert_caption(page: Any, editor: Any, caption: str,
                    logger: Optional[logging.Logger] = None) -> dict:
@@ -184,16 +219,22 @@ def insert_caption(page: Any, editor: Any, caption: str,
     log = logger or logging.getLogger(__name__)
     expected = caption.strip()
 
+    # 2026-11-25：清空失败**不再**「继续写」—— 脏编辑器上叠加写入会把正文写 2~4 遍
+    # （真机回读到 337/503/671 字），最后被判 CAPTION_MISMATCH。这里 fail-closed。
     try:
-        clear_caption_editor(page, log)
-    except Exception as exc:  # noqa: BLE001 — 清空失败不致命，下面照写
-        log.warning(f"清空描述编辑器失败（继续写）：{type(exc).__name__}: {exc}")
+        if not clear_caption_editor(page, log):
+            return {"ok": False, "strategy": "clear_failed", "actual": "",
+                    "verify": {"ok": False, "problems": ["CAPTION_CLEAR_FAILED：清空未生效，拒绝叠加写入"]}}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "strategy": "clear_failed", "actual": "",
+                "verify": {"ok": False, "problems": [f"清空异常：{type(exc).__name__}: {exc}"]}}
 
     attempts = []
 
     # ① 原生按键造段：段间 Enter×2 —— 编辑器自己生成块级节点，React 状态同步
     try:
-        clear_caption_editor(page, log)
+        if not clear_caption_editor(page, log):
+            raise RuntimeError("clear_failed")
         segments = split_paragraphs(expected) or [expected]
         page.keyboard.insert_text(segments[0])
         for seg in segments[1:]:
@@ -205,7 +246,8 @@ def insert_caption(page: Any, editor: Any, caption: str,
 
     # ② 整段 insert_text（单次 Input.insertText）
     try:
-        clear_caption_editor(page, log)
+        if not clear_caption_editor(page, log):
+            raise RuntimeError("clear_failed")
         page.keyboard.insert_text(expected)
         attempts.append(("insert_text", read_caption(editor)))
     except Exception as exc:  # noqa: BLE001

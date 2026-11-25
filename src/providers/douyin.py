@@ -37,36 +37,90 @@ def _strip_tail_noise(s: str) -> str:
     return out
 
 
-def _caption_matches(actual: str, expected: str) -> bool:
+_PUNCT_EQUIV = {
+    "，": ",", ",": "，", "。": ".", ".": "。", "：": ":", ":": "：",
+    "；": ";", ";": "；", "！": "!", "!": "！", "？": "?", "?": "？",
+    "（": "(", "(": "（", "）": ")", ")": "）", "、": ",", "％": "%", "%": "％",
+    "～": "~", "~": "～", "－": "-", "-": "－", "／": "/", "/": "／",
+}
+
+
+def _content_key(s: str) -> str:
+    """**唯一比对口径**：删零宽/NBSP/全部空白后的内容串。
+
+    2026-11-25 dcs-power-1：`len(view)=len(expect)=176`，只差换行位置，却仍判
+    CAPTION_MISMATCH —— 说明「先比原始长度/原始串」的入口还在别处生效。
+    现在所有判定都从 key 出发：**长度、相等、相似度全部在归一化之后**，
+    原始长度只用来打日志，绝不参与判定。
+    """
+    from src.utils.douyin_caption import normalize as _norm
+    return _norm(_normalize_caption(s))
+
+
+def _punct_only_diff(a_key: str, e_key: str) -> bool:
+    """全长相等、逐字只有「全/半角标点」差异 → 平台规范化，放行。"""
+    if len(a_key) != len(e_key) or a_key == e_key:
+        return False
+    for x, y in zip(a_key, e_key):
+        if x == y:
+            continue
+        if _PUNCT_EQUIV.get(x) != y and _PUNCT_EQUIV.get(y) != x:
+            return False
+    return True
+
+
+def _dump_caption_mismatch(actual: str, expected: str, dump_to) -> None:
+    """把两侧完整原文落到 run 目录，下次出事不用猜（以前只有 12 字上下文）。"""
+    if not dump_to:
+        return
+    try:
+        import json
+        from pathlib import Path as _Path
+        a_key, e_key = _content_key(actual), _content_key(expected)
+        i = next((k for k in range(min(len(a_key), len(e_key))) if a_key[k] != e_key[k]),
+                 min(len(a_key), len(e_key)))
+        _Path(dump_to).write_text(json.dumps({
+            "actual": actual, "expected": expected,
+            "len_actual": len(actual), "len_expected": len(expected),
+            "len_key_actual": len(a_key), "len_key_expected": len(e_key),
+            "first_diff_key": i,
+            "key_actual_around": a_key[max(0, i - 15):i + 15],
+            "key_expected_around": e_key[max(0, i - 15):i + 15],
+            "raw_actual_nl": actual.count("\n"), "raw_expected_nl": expected.count("\n"),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001 — 取证失败不能影响发布判定
+        logger.warning(f"CAPTION_MISMATCH 取证落盘失败：{exc}")
+
+
+def _caption_matches(actual: str, expected: str, dump_to=None) -> bool:
     """回读文本是否与期望一致。
 
     2026-11-18 事故（只发出去 1/3 的直接原因）：
       写入本身是对的，但话题芯片插入后正文尾部会留 5 个零宽空格 + 一个孤立 `#`，
       严格相等判等 → `CAPTION_MISMATCH` 假红，整条片被拦下不发布。
 
-    现在的判据（既要拦住真错位，又不能被尾部噪声骗）：
-      1. 归一化（删零宽/NBSP、压空白）后**严格相等** → 通过；
-      2. 否则算相似度，要求 ≥ 0.95 **且** 所有差异字符都落在末尾 12 个字符内、
-         且差异字符只可能是 `#` / 分隔符 / 空白 —— 这正是「芯片尾噪声」的形状；
-      3. 其余一律不通过（正文被重排、话题错位、丢字仍然拦）。
+    2026-11-25 事故（dcs-power-1）：`len(view)=len(expect)=176`，只差一个换行位置，
+    仍被判失败。根因是「原始长度/原始串」参与判定的入口不止一处。
+
+    现口径（**所有比较都在空白归一化之后**）：
+      1. `_content_key` 相等 → 通过（换行/空格/零宽/NBSP/全角空格差异全部吃掉）；
+      2. 仅「全/半角标点」差异 → 通过（平台规范化，记 CAPTION_PUNCT_DIFF）；
+      3. 尾噪声形状（差异只在末尾 12 字内且只含 # / 分隔符 / 空白）→ 通过；
+      4. 其余一律拦，并把两侧原文落盘取证。
     """
     a, e = _normalize_caption(actual), _normalize_caption(expected)
     if not a:
         return False
-    if a == e:
+
+    a_key, e_key = _content_key(actual), _content_key(expected)
+    if a_key == e_key:
+        if a != e or len(actual) != len(expected):
+            logger.info("CAPTION_WS_DIFF: 仅空白/换行/零宽差异（平台并段或折叠），放行 "
+                        "raw=%d→%d key=%d", len(expected), len(actual), len(e_key))
         return True
 
-    # 2026-11-22 假阴性 + 2026-11-23 第三次复发：
-    # 抖音会把正文里的 `\n\n` 吞掉/并段，内容一字不差、数字全在，但原始长度 237 vs 238
-    # → 只要拿「原始长度/原始字符串」参与判定，就必然误删片子。
-    # 所以**先按去空白后的内容比**（口径复用 douyin_caption.normalize，全仓唯一实现），
-    # 长度只在归一化之后才有意义。
-    from src.utils.douyin_caption import normalize as _norm_content
-    a_ns, e_ns = _norm_content(a), _norm_content(e)
-    if a_ns == e_ns:
-        if a != e:
-            logger.info("CAPTION_WS_DIFF: 仅空白/换行差异（平台并段），内容一致放行 "
-                        "raw=%d→%d norm=%d", len(e), len(a), len(e_ns))
+    if _punct_only_diff(a_key, e_key):
+        logger.info("CAPTION_PUNCT_DIFF: 仅全/半角标点差异，放行 key=%d", len(e_key))
         return True
 
     a2, e2 = _strip_tail_noise(a), _strip_tail_noise(e)
@@ -77,6 +131,7 @@ def _caption_matches(actual: str, expected: str) -> bool:
 
     ratio = difflib.SequenceMatcher(None, a2, e2).ratio()
     if ratio < 0.95:
+        _dump_caption_mismatch(actual, expected, dump_to)
         return False
     # 差异必须全部落在尾部 12 个字符内，且只可能是分隔/噪声字符
     sm = difflib.SequenceMatcher(None, a2, e2)
@@ -86,8 +141,10 @@ def _caption_matches(actual: str, expected: str) -> bool:
             continue
         extra = (a2[i1:i2] + e2[j1:j2])
         if min(i1, j1) < tail_start:
+            _dump_caption_mismatch(actual, expected, dump_to)
             return False
         if any(ch not in _TAIL_NOISE for ch in extra):
+            _dump_caption_mismatch(actual, expected, dump_to)
             return False
     return True
 
@@ -585,7 +642,9 @@ class DouyinProvider(BaseSocialProvider):
                             }""") or "").strip()
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(f"正文（去芯片）回读失败，退回 innerText: {exc}")
-                if filled_text and not _caption_matches(_body_view, full_text):
+                _dump_path = str(Path(video_path).parent / "caption_mismatch.json") \
+                    if video_path else None
+                if filled_text and not _caption_matches(_body_view, full_text, dump_to=_dump_path):
                     # 排障用：给出首个差异位置与两边真实长度（否则只看到被截断的前 120 字，猜不到原因）
                     _i = next((i for i, (a, b) in enumerate(zip(_body_view, full_text)) if a != b),
                               min(len(_body_view), len(full_text)))

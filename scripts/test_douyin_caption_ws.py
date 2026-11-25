@@ -83,6 +83,31 @@ def main() -> int:
           and "ok: gotNorm === want && lines" not in dom_src)
     check("③ _dom_ok 单独给出 layoutOk/merged 证据", "layoutOk:" in dom_src and "merged:" in dom_src)
 
+    # ── ④ dcs-power-1 真机取证（2026-11-25）───────────────────────
+    # 真上传页上：平台把段落换行变成 \u200b 塞进文本节点，textContent 回读 0 换行，
+    # 长度还比原文多 1（177 vs 176）—— 这才是「len 相等/差一个换行」的真身。
+    import json as _json
+    import tempfile as _tempfile
+
+    from src.providers.douyin import _caption_matches as _cm, _content_key
+
+    real_expect = "国家能源局刚公布的数据：前 10 个月全社会用电量同比增长 3.7%，看着很平稳。\n拆开看，互联网等数据服务业用电量同比增速超过 40%。\n同一天，国家数据局启动行动计划。"
+    real_view = real_expect.replace("\n", "\u200b") + "\u200b"      # 平台 ZWSP 版（0 换行）
+    check("④ 平台把换行变 ZWSP → 放行",
+          _cm(real_view, real_expect), f"{len(real_view)} vs {len(real_expect)}")
+    check("④ 归一化后 key 长度一致",
+          len(_content_key(real_view)) == len(_content_key(real_expect)),
+          f"{len(_content_key(real_view))} vs {len(_content_key(real_expect))}")
+    check("④ 全角/半角标点差异 → 放行",
+          _cm(real_expect.replace("3.7%", "3.7％"), real_expect))
+    bad = real_expect.replace("40%", "30%")
+    tmp_dump = str(__import__("pathlib").Path(_tempfile.mkdtemp()) / "caption_mismatch.json")
+    check("④ 真数字改写仍然拦", not _cm(bad, real_expect, dump_to=tmp_dump))
+    dump = _json.loads(__import__("pathlib").Path(tmp_dump).read_text(encoding="utf-8"))
+    check("④ 失败时两侧原文落盘可复盘",
+          dump["len_expected"] == len(real_expect) and "key_actual_around" in dump,
+          f"{dump.get('len_key_actual')} vs {dump.get('len_key_expected')}")
+
     print(f"\nPASS {PASS} 项" + (f"｜FAIL {len(FAIL)}: {FAIL}" if FAIL else "｜0 项失败"))
     return 1 if FAIL else 0
 
