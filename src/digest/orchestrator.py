@@ -161,9 +161,13 @@ def filter_and_dedup(
         dt_cst = parse_to_cst(raw_pub)
         if max_days is not None and not is_within_days(dt_cst, max_days, now_cst):
             continue
-        it["formatted_cst"] = (
-            dt_cst.strftime("%Y-%m-%d %H:%M (UTC+8)") if dt_cst else "今日实时 (UTC+8)"
-        )
+        if dt_cst:
+            it["formatted_cst"] = dt_cst.strftime("%Y-%m-%d %H:%M (UTC+8)")
+        elif it.get("date_unknown"):
+            # 官方列表页/sitemap 没给日期 —— 老老实实说不知道，不许装成「今日实时」
+            it["formatted_cst"] = "官网未标日期"
+        else:
+            it["formatted_cst"] = "今日实时 (UTC+8)"
         valid_time.append(it)
 
     fresh: List[Dict[str, Any]] = []

@@ -23,6 +23,15 @@ SOURCE_TIER: Dict[str, str] = {
     "msr": "official",
     "nvidia": "official",
     "huggingface": "official",
+    # ── 国内厂商官方出口（2026-11-25 增补；官网/技术博客/GitHub 均按官方层）──
+    "zhipu": "official",      # 智谱 zhipuai.cn 研究列表
+    "minimax": "official",    # MiniMax 官网博客
+    "deepseek": "official",   # DeepSeek API Docs sitemap（news/*）
+    "kimi": "official",       # Kimi/Moonshot 开放平台博客
+    "qwen": "official",       # 通义 Qwen 官方博客 RSS
+    "hunyuan": "official",    # 腾讯混元 GitHub releases
+    "stepfun": "official",    # 阶跃星辰 GitHub releases
+    "modelbest": "official",  # 面壁 OpenBMB GitHub releases
     # ── 具名权威媒体 ─────────────────────────────────────────────
     "reuters": "media",
     "arstechnica": "media",
