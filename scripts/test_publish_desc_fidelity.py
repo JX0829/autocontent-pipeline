@@ -73,7 +73,9 @@ def main() -> int:
 
     # ⑤ 话题芯片文字校验
     df = read("src/providers/douyin_form.py")
-    check("⑤ 话题芯片文字 != 期望要记账", "芯片文字被平台改写" in df)
+    # 2026-11-25：芯片不符不再只是「记账」，还要撤回该芯片（文字措辞随实现更新）
+    check("⑤ 话题芯片文字 != 期望要记账并撤回",
+          ("芯片被平台改写" in df) and ("撤回" in df))
     check("⑤ 无联想项不写纯文本（旧约束仍在）", "无匹配联想项" in df)
 
     print(f"\nPASS {PASS} 项" + (f"｜FAIL {len(FAIL)}: {FAIL}" if FAIL else "｜0 项失败"))

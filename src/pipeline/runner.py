@@ -869,6 +869,13 @@ def main(argv: list[str] | None = None) -> int:
     except ContractError as exc:
         print(f"[material] {exc}", file=sys.stderr)
         return EXIT_CONTRACT
+    # 物料来源路径：desc_sync 要拿它判「run 里的快照 vs 物料原文」是否分叉。
+    # （没这条路径，三源里就只剩 run 内的两份副本，改物料永远发现不了）
+    try:
+        if args.material and str(args.material) not in ("-", "/dev/null"):
+            os.environ["AUTOCONTENT_MATERIAL_PATH"] = str(Path(args.material).expanduser().resolve())
+    except Exception:  # noqa: BLE001 — 记路径失败不影响跑
+        pass
     account = args.account or ((cfg.get("inputs") or {}).get("account") or {}).get("default") \
         or ((material or {}).get("account"))
     account = account or "unknown"

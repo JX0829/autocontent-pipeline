@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -180,6 +181,14 @@ def exec_intake(ctx: StepContext) -> dict[str, str]:
     if not ctx.material:
         raise ExecutorError("没有可用物料（--material /dev/null 不能进入真实执行）")
     man = _write_json(ctx.out("manifest.json"), ctx.material)
+    # 物料来源 + 正文指纹：发布前 desc_sync 用它判「物料改没改」（2026-11-25 三处卡点③）
+    _mp = os.environ.get("AUTOCONTENT_MATERIAL_PATH") or ""
+    _body = str((ctx.material or {}).get("body") or "")
+    _write_json(ctx.out("material_source.json"), {
+        "path": _mp,
+        "body_sha256": hashlib.sha256(_body.encode("utf-8")).hexdigest()[:16] if _body else "",
+        "body_len": len(_body),
+    })
     return {"manifest": str(man)}
 
 
@@ -929,6 +938,24 @@ def exec_publish(ctx: StepContext) -> dict[str, str]:
     if decision != "approve":
         raise ExecutorError(
             f"发布拦截（门禁2 审批）：decision={decision or '缺失'}，必须 approve 才能发布")
+
+    # ---- 门禁2.2：简介三源对齐（2026-11-25 · 三处卡点之③）----
+    # materials body / run manifest.body / draft.video_desc 三份副本各自可写，
+    # 以前「改一处被另一处覆盖」而且没人吭声；现在发布前按物料正文统一回填，
+    # 有分歧就落 desc_sync.json 并存进 report（谁被覆盖、覆盖成什么，一眼能查）。
+    from src.utils.desc_sync import sync_desc
+    _sync = sync_desc(ctx.run_root)
+    report["desc_sync"] = _sync
+    if not _sync.get("ok"):
+        report["failed"].append({"platform": "*", "gate": "desc_sync",
+                                 "error": _sync.get("error") or "简介三源无法裁决",
+                                 "fix": "补齐物料 body，或手工对齐 manifest.body 与 video_desc"})
+        report["receipt"] = f"🚫 简介三源冲突（{_sync.get('error')}），未发布"
+        return _out()
+    if _sync.get("changed"):
+        print(f"      · 简介三源已对齐到 {_sync['truth']}：{_sync['changed']}")
+    if _sync.get("divergences"):
+        print(f"      · 简介分歧（已按物料回填）：{'；'.join(_sync['divergences'])}")
 
     draft = _load_draft(ctx)
     dry_run = bool(params.get("dry_run", True))

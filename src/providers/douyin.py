@@ -515,7 +515,10 @@ class DouyinProvider(BaseSocialProvider):
 
                 # 3c. 话题：敲 #关键词 → 点联想面板 → 真话题节点（[data-mention="#"]）
                 from src.providers import douyin_form
-                _tp = douyin_form.fill_topics(page, topics, log_obj=logger)
+                # expected_body：把「正文本身」交给话题环节兜底 —— 联想项插错字留下的
+                # 碎片（glm54-1 的 4#G455LLM）不属于任何声明 tag 的后缀，旧启发式抓不到。
+                _tp = douyin_form.fill_topics(page, topics, log_obj=logger,
+                                             expected_body=full_text)
                 topics_declared, topics_landed = _tp["declared"], _tp["landed"]
                 topics_ok = bool(_tp["ok"])
                 if topics_declared and not topics_ok:
