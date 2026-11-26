@@ -397,6 +397,19 @@ def _prepare_props(ctx: StepContext, draft: dict[str, Any]) -> Path:
         props_data["content_type"] = "textbook_story"
         props_data["textbook"] = (ctx.material or {}).get("textbook") or {}
         props_data["compliance"] = (ctx.material or {}).get("compliance") or {}
+    # R2/R3/R6/R7：物料插图落盘 + 绑定分镜（只有 tech 模板吃图；其余模板逐帧不变）
+    if _comp == "TechStoryVideo" and not _is_literary:
+        from src.utils.inline_images import apply_images, stage_images
+        _img = stage_images(ctx.material or {}, scene_count=len(props_data.get("scenes") or []),
+                            props_dir=props_dir, public_prefix=public_prefix)
+        apply_images(props_data, _img)
+        _write_json(ctx.out("images.json"), _img)
+        if _img.get("attached"):
+            print(f"      · 片中插图 {len(_img['attached'])} 张"
+                  f"（声明 {_img['declared']}，跳过 {len(_img['skipped'])}）")
+        elif _img.get("declared"):
+            print("      · 片中插图 0 张（全部跳过，按纯文字渲染）")
+
     _write_json(props_path, props_data)
     return props_path
 

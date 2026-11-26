@@ -4,10 +4,20 @@
   "title": "AutoContent 最小物料契约（manifest）",
   "description": "使用方只需提供 title + (body 或 source_url)。其余 15 个脚本字段由 expand_script 步的 llm.main 扩写，禁止让模型凭空编造事实。",
   "type": "object",
-  "required": ["title"],
+  "required": [
+    "title"
+  ],
   "anyOf": [
-    { "required": ["body"] },
-    { "required": ["source_url"] }
+    {
+      "required": [
+        "body"
+      ]
+    },
+    {
+      "required": [
+        "source_url"
+      ]
+    }
   ],
   "properties": {
     "title": {
@@ -36,9 +46,47 @@
     },
     "images": {
       "type": "array",
-      "maxItems": 3,
-      "items": { "type": "string", "minLength": 3, "maxLength": 1000 },
-      "description": "实景截图（本地路径或 URL），≤3 项；缺失则渲染层生成 UI 卡"
+      "maxItems": 8,
+      "description": "片中插图（SPEC-20261120）：每项须为 {url|path, source, scene_index}；实际最多上画面 3 张，第 4 张起丢弃并告警。字符串形态无 source/scene_index → 丢弃",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 1000
+          },
+          {
+            "type": "object",
+            "required": [
+              "source",
+              "scene_index"
+            ],
+            "properties": {
+              "url": {
+                "type": "string",
+                "minLength": 3
+              },
+              "path": {
+                "type": "string",
+                "minLength": 3
+              },
+              "src": {
+                "type": "string",
+                "minLength": 3
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              },
+              "scene_index": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": true
+          }
+        ]
+      }
     },
     "task_id": {
       "type": "string",
@@ -47,12 +95,19 @@
     },
     "content_type": {
       "type": "string",
-      "enum": ["tech_news", "textbook_story"],
+      "enum": [
+        "tech_news",
+        "textbook_story"
+      ],
       "description": "物料品类：tech_news（科技速报，缺省）| textbook_story（课文故事，F-2026-11-12）"
     },
     "target_account_type": {
       "type": "string",
-      "enum": ["tech", "news", "edu"],
+      "enum": [
+        "tech",
+        "news",
+        "edu"
+      ],
       "description": "目标账号类型；edu = 课文故事/教育号（2026-11-12 新增）"
     },
     "textbook": {
@@ -61,7 +116,9 @@
     },
     "facts": {
       "type": "array",
-      "items": { "type": "object" },
+      "items": {
+        "type": "object"
+      },
       "description": "可核查事实卡（content_type=textbook_story 时必填，≥3 条且每条 source 非空）：[{claim, source, confidence}]"
     },
     "storyboard_hint": {

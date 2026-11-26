@@ -11,6 +11,7 @@ import {
   Easing,
 } from 'remotion';
 import TL from './tech_scene_timeline.json';
+import { InlineMediaBlock } from '../components/InlineMediaBlock';
 
 /**
  * 科技类视频模板（TechStoryVideo）· 全屏 AI 视频素材版
@@ -57,6 +58,10 @@ type SceneLike = {
   audio?: string;
   start: number;
   frames: number;
+  /** 片中插图（SPEC-20261120 R1）：visual_type=media_showcase 且带图才渲染 */
+  visualType?: string;
+  mediaUrl?: string | null;
+  mediaSource?: string | null;
 };
 
 export type TechProps = {
@@ -84,6 +89,9 @@ export type TechProps = {
     audio_src?: string;
     start_frame: number;
     duration_frames: number;
+    visual_type?: string;
+    media_asset_url?: string | null;
+    media_source?: string | null;
   }>;
 };
 
@@ -125,6 +133,9 @@ const normalize = (props: TechProps) => {
         audio: s.audio_src,
         start: s.start_frame,
         frames: s.duration_frames,
+        visualType: s.visual_type,
+        mediaUrl: s.media_asset_url || null,
+        mediaSource: s.media_source || null,
       })),
     };
   }
@@ -301,6 +312,8 @@ const Progress: React.FC<{ total: number }> = ({ total }) => {
 
 export const TechStoryVideo: React.FC<TechProps> = (props) => {
   const safeX2 = useSafeX();
+  // 同一模板吃 1080×1920 与 1920×1080 两种画幅（SPEC-20261120 A2/A3）
+  const landscape = useVideoConfig().width >= 1600;
   const cfg = normalize(props);
   const first = cfg.scenes[0];
   const bodyStart = first ? first.frames : 0;
@@ -366,6 +379,22 @@ export const TechStoryVideo: React.FC<TechProps> = (props) => {
           ) : (
             <SceneTag scene={s} />
           )}
+          {s.visualType === 'media_showcase' && s.mediaUrl ? (
+            <div
+              style={{
+                position: 'absolute',
+                left: safeX2,
+                right: safeX2,
+                top: landscape ? 400 : 760,
+              }}
+            >
+              <InlineMediaBlock
+                url={s.mediaUrl}
+                source={s.mediaSource}
+                variant={landscape ? 'landscape' : 'portrait'}
+              />
+            </div>
+          ) : null}
           <Subtitles scene={s} />
           {s.audio ? <Audio src={staticFile(s.audio)} volume={1} /> : null}
           <Audio src={staticFile(s.index === 0 ? 'sfx/ding.wav' : 'sfx/whoosh.wav')} volume={0.18} />
