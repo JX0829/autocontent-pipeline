@@ -118,6 +118,20 @@ def load_env_file(path: Path | None = None) -> dict[str, str]:
     return data
 
 
+def _header_env_keys(cfg: dict[str, Any]) -> set[str]:
+    """provider 层 `headers`（头名 → 环境变量名）里声明的键。
+
+    这些键由 LLMClient 动态读取（`os.getenv(env_key)`），静态正则扫不到，
+    所以巡检时必须把它们显式算成「代码在读」，否则会误报 DEADKEY。
+    """
+    keys: set[str] = set()
+    for prov in (cfg.get("providers") or {}).values():
+        hmap = prov.get("headers")
+        if isinstance(hmap, dict):
+            keys |= {str(v) for v in hmap.values() if v}
+    return keys
+
+
 def _declared(cfg: dict[str, Any]) -> tuple[set[str], set[str], set[str]]:
     """从 pipeline.yaml 取：所有声明键 / 必填键 / 可选键。"""
     providers = cfg.get("providers") or {}
@@ -125,6 +139,7 @@ def _declared(cfg: dict[str, Any]) -> tuple[set[str], set[str], set[str]]:
     for prov in providers.values():
         for v in (prov.get("env") or {}).values():
             all_declared.add(str(v))
+    all_declared |= _header_env_keys(cfg)
 
     binding = (cfg.get("contract") or {}).get("config_binding") or {}
     required = {str(k) for k in binding.get("required_env") or []}
@@ -190,7 +205,8 @@ def audit(cfg: dict[str, Any] | None = None) -> AuditResult:
         cfg = load_pipeline()
     env_file = load_env_file()
     declared, required, optional = _declared(cfg)
-    read = code_read_keys()
+    # provider.headers 声明的键由 LLMClient 动态读取，静态扫描看不见，这里补上
+    read = code_read_keys() | _header_env_keys(cfg)
 
     res = AuditResult(
         declared=declared, required=required, optional=optional,
