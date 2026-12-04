@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import traceback
@@ -29,7 +30,7 @@ from src.digest import config as dcfg                                 # noqa: E4
 from src.digest import orchestrator as orch                           # noqa: E402
 
 TZ = ZoneInfo("Asia/Shanghai")
-NOW = datetime(2026, 11, 14, 12, 0, tzinfo=TZ)
+NOW = datetime.now(TZ)   # 相对真实时间生成 fixtures，否则隔天全部过期（板块恒空）
 ORIG_FETCHERS = dict(orch.FETCHERS)
 ORIG_FETCH_X = orch.fetch_x_pool
 RESULTS: List[tuple[str, bool, str]] = []
@@ -112,7 +113,8 @@ def patch_new(fx, cfg, calls: Optional[List[str]] = None):
         return wrapper
 
     orch.FETCHERS.update({
-        "blog": spy("blog", None), "hf": spy("hf", None), "arxiv": spy("arxiv", None),
+        "blog": spy("blog", None), "media": spy("media", None),
+        "hf": spy("hf", None), "arxiv": spy("arxiv", None),
         "github": spy("github", None), "reddit": spy("reddit", None),
     })
     orch.fetch_x_pool = lambda xcfg, fallback_limit=8: (calls.append("x") if calls is not None else None) or \
@@ -128,7 +130,9 @@ def base_cfg(tmp: Path) -> Dict[str, Any]:
 
 # ── T1：A/B 等价（默认配置 = 迁移前行为）────────────────────────
 def test_t1_parity() -> None:
+    """A/B 等价只在回滚开关下成立（DIGEST_CREDIBILITY=off = 迁移前行为，同 A6）。"""
     restore_new()
+    os.environ["DIGEST_CREDIBILITY"] = "off"
     legacy = load_legacy()
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -143,8 +147,9 @@ def test_t1_parity() -> None:
         Path(cfg["paths"]["seen_file"]).write_text(json.dumps({"gh_low": {"timestamp": 1e9}}), encoding="utf-8")
         patch_new(fixtures(), cfg)
         new_text, new_snap = orch.build_unified_hotspot_digest(cfg)
-        new_uids = [new_snap[k]["unique_id"] for k in sorted(new_snap, key=int)]
+        new_uids = [new_snap[k]["unique_id"] for k in sorted([k for k in new_snap if str(k).isdigit()], key=int)]
 
+    os.environ.pop("DIGEST_CREDIBILITY", None)
     check("T1 A/B unique_id 序列完全一致", old_uids == new_uids, f"old={old_uids} new={new_uids}")
     check("T1 A/B 正文完全一致", old_text == new_text,
           "" if old_text == new_text else "正文有差异（格式漂移）")
@@ -157,6 +162,7 @@ def test_t2_papers_off() -> None:
     calls: List[str] = []
     with tempfile.TemporaryDirectory() as d:
         cfg = base_cfg(Path(d))
+        cfg["papers"] = False
         patch_new(fixtures(), cfg, calls)
         text, snap = orch.build_unified_hotspot_digest(cfg)
     check("T2 papers=false 时不调用 HF/arXiv", "hf" not in calls and "arxiv" not in calls, f"calls={calls}")
@@ -198,7 +204,7 @@ def test_t3_dedupe() -> None:
         cfg = base_cfg(Path(d))
         patch_new(fx, cfg)
         _, snap = orch.build_unified_hotspot_digest(cfg)
-    gh = [snap[k]["unique_id"] for k in sorted(snap, key=int) if snap[k]["source"] == "github"]
+    gh = [snap[k]["unique_id"] for k in sorted([k for k in snap if str(k).isdigit()], key=int) if snap[k]["source"] == "github"]
     check("T3 GitHub 按今日涨星排序（900 > 300）", gh[:2] == ["gh_high", "gh_mid"], str(gh))
 
 
@@ -238,12 +244,16 @@ def test_t5_merged() -> None:
         cfg = base_cfg(Path(d))
         patch_new(fixtures(), cfg)
         text, snap = orch.build_unified_hotspot_digest(cfg)
-    uids = [snap[k]["unique_id"] for k in sorted(snap, key=int)]
-    check("T5 总条数 ≤6", len(uids) <= 6, f"{len(uids)} 条: {uids}")
-    check("T5 GitHub 与 Reddit 同时在池子里", {"gh_high", "rd_2"} <= set(uids), str(uids))
-    check("T5 跨源同实体只留一条（rd_1 讲 b/high）", "rd_1" not in uids, str(uids))
+    uids = [snap[k]["unique_id"] for k in sorted([k for k in snap if str(k).isdigit()], key=int)]
+    check("T5 总条数 ≤8", len(uids) <= 8, f"{len(uids)} 条: {uids}")
+    check("T5 正文含 GitHub（media 档）", {"gh_high"} <= set(uids), str(uids))
+    check("T5 Reddit 按 R7 属 rumor，不进正文", not any(u.startswith("rd_") for u in uids), str(uids))
+    _rumors = [snap[k] for k in snap if str(k).startswith("线索")]
+    check("T5 Reddit 落在线索池", any(str(r.get("source")) == "reddit" for r in _rumors),
+          str([(str(k), r.get("source")) for k, r in zip([k for k in snap if str(k).startswith("线索")], _rumors)]))
     check("T5 板块标题带合并池说明", "合并池" in text, "")
-    check("T5 快照编号从 1 连续", sorted(snap, key=int) == [str(i) for i in range(1, len(snap) + 1)], str(sorted(snap, key=int)))
+    _keys = [k for k in snap if str(k).isdigit()]
+    check("T5 快照编号从 1 连续", sorted(_keys, key=int) == [str(i) for i in range(1, len(_keys) + 1)], str(sorted(_keys, key=int)))
 
 
 # ── A4：快照兼容 ─────────────────────────────────────────────
@@ -255,7 +265,7 @@ def test_a4_snapshot() -> None:
         _, snap = orch.build_unified_hotspot_digest(cfg)
         on_disk = json.loads(Path(cfg["paths"]["snapshot_file"]).read_text(encoding="utf-8"))
     first = on_disk.get("1") or {}
-    check("A4 顶层是编号 dict", isinstance(on_disk, dict) and on_disk and all(k.isdigit() for k in on_disk), str(list(on_disk)[:3]))
+    check("A4 顶层是编号 dict", isinstance(on_disk, dict) and on_disk and all(str(k).isdigit() or str(k).startswith("线索") for k in on_disk), str(list(on_disk)[:3]))
     check("A4 取 \"1\" 的 url/title/source 齐全", all(first.get(f) for f in ("url", "title", "source")),
           str({f: bool(first.get(f)) for f in ("url", "title", "source")}))
     check("A4 每条含 unique_id/published_at/formatted_cst/badge",

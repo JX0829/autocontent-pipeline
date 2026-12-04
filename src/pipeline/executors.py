@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
 import os
+import time
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -180,6 +182,14 @@ def exec_intake(ctx: StepContext) -> dict[str, str]:
     if not ctx.material:
         raise ExecutorError("没有可用物料（--material /dev/null 不能进入真实执行）")
     man = _write_json(ctx.out("manifest.json"), ctx.material)
+    # 物料来源 + 正文指纹：发布前 desc_sync 用它判「物料改没改」（2026-11-25 三处卡点③）
+    _mp = os.environ.get("AUTOCONTENT_MATERIAL_PATH") or ""
+    _body = str((ctx.material or {}).get("body") or "")
+    _write_json(ctx.out("material_source.json"), {
+        "path": _mp,
+        "body_sha256": hashlib.sha256(_body.encode("utf-8")).hexdigest()[:16] if _body else "",
+        "body_len": len(_body),
+    })
     return {"manifest": str(man)}
 
 
@@ -250,6 +260,43 @@ def exec_expand_script(ctx: StepContext) -> dict[str, str]:
               f"未用生成 tags：{audit['dropped_generated'] or '无'}）")
     if codes:
         raise ExecutorError(f"物料绑定自证失败：{'、'.join(codes)}（见 material_binding.json）")
+
+    # ---- 简介必须以物料正文为基底（只删不改），这里再做一次硬保证 ----
+    # hotspot_extractor 里已有同款覆盖，但课文分支会提前 return、其它未来路径也可能绕过，
+    # 所以在「落 draft_script.json 之前」统一收口：物料有 body 就用它。
+    from src.utils.video_desc import material_body_desc
+    _mb = material_body_desc(man) if str(man.get("body") or "").strip() else ""
+    if _mb and str(final.get("video_desc") or "").strip() != _mb:
+        print(f"      · 简介改以物料正文为基底（{len(str(final.get('video_desc') or ''))} 字 → {len(_mb)} 字）")
+        final["video_desc"] = _mb
+        final["video_desc_source"] = "material.body"
+
+    # ---- 早闸门（2026-11-23）：分镜二次创作 + 专名保真，在 expand 步就判 ----
+    # 以前 creator_take 门禁只在 TTS 步（_prepare_props）跑：生成「史上最强」这种绝对化词，
+    # 要白跑 expand + TTS ~10 分钟才 raise。现在提前到落盘前，失败成本 ≈ 一次 LLM 调用。
+    _tpl_id = str(final.get("template_id") or man.get("template_id") or "")
+    _literary = (_tpl_id in ("textbook_story", "ink_story")
+                 or str(man.get("content_type") or "") in ("textbook_story", "ink_story")
+                 or bool(man.get("textbook")))
+    if _literary:
+        print("      · 早闸门 SKIP：文学类模板（textbook/ink）不适用新闻锐评与专名保真口径")
+    else:
+        from src.utils.creator_take_guard import check_creator_takes
+        from src.utils.material_terms import check_terms
+        from src.utils.material_terms import report as terms_report
+        _scenes = final.get("scenes") or []
+        _gate_errors = check_creator_takes(_scenes, final.get("fact_summary_150", ""))
+        _gate_errors += check_terms(man, _scenes)
+        _terms = terms_report(man, _scenes)
+        _write_json(ctx.out("script_gate.json"), {"errors": _gate_errors, "terms": _terms})
+        print(f"      · 早闸门：专名保真 {_terms['hits']} 命中 / 共 {len(_terms['terms'])}"
+              f"（coverage={_terms['coverage']}）")
+        if _gate_errors:
+            if os.environ.get("ALLOW_LEGACY_NO_TAKE") == "1":
+                print("      · WARN 早闸门被 ALLOW_LEGACY_NO_TAKE=1 绕过（仅限历史 run 重渲染）")
+            else:
+                raise ExecutorError("脚本早闸门未通过（expand 步即拦，未进 TTS/渲染）:\n  "
+                                    + "\n  ".join(_gate_errors))
 
     out = _write_json(ctx.out("draft_script.json"), final)
     return {"draft_script": str(out), "material_binding": str(ctx.out("material_binding.json"))}
@@ -350,6 +397,19 @@ def _prepare_props(ctx: StepContext, draft: dict[str, Any]) -> Path:
         props_data["content_type"] = "textbook_story"
         props_data["textbook"] = (ctx.material or {}).get("textbook") or {}
         props_data["compliance"] = (ctx.material or {}).get("compliance") or {}
+    # R2/R3/R6/R7：物料插图落盘 + 绑定分镜（只有 tech 模板吃图；其余模板逐帧不变）
+    if _comp == "TechStoryVideo" and not _is_literary:
+        from src.utils.inline_images import apply_images, stage_images
+        _img = stage_images(ctx.material or {}, scene_count=len(props_data.get("scenes") or []),
+                            props_dir=props_dir, public_prefix=public_prefix)
+        apply_images(props_data, _img)
+        _write_json(ctx.out("images.json"), _img)
+        if _img.get("attached"):
+            print(f"      · 片中插图 {len(_img['attached'])} 张"
+                  f"（声明 {_img['declared']}，跳过 {len(_img['skipped'])}）")
+        elif _img.get("declared"):
+            print("      · 片中插图 0 张（全部跳过，按纯文字渲染）")
+
     _write_json(props_path, props_data)
     return props_path
 
@@ -698,7 +758,22 @@ def exec_approval(ctx: StepContext) -> dict[str, str]:
     except Exception as exc:  # noqa: BLE001 — 渠道不可用必须变成步失败，不能裸抛到 runner
         raise ExecutorError(f"审批渠道不可用（mode={mode}）：{exc}") from exc
 
-    out = _write_json(ctx.out("approval.json"), result)
+    # 超时**不许覆盖**已经落地的 approve：今天三次审批就是这么被「吃掉」的 ——
+    # 人点了批准，等待方因 worktree 隔离没读到、600s 后写 reject，卡片翻红，
+    # 用户以为没批过只能再点一次。（路径已修，这里再加一道幂等保护）
+    _ap_path = ctx.out("approval.json")
+    if result.get("decided_by") == "feishu_timeout" and Path(_ap_path).exists():
+        try:
+            _prev = json.loads(Path(_ap_path).read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            _prev = {}
+        if str(_prev.get("decision") or "") == "approve":
+            result = {**_prev,
+                      "timeout_ignored_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                      "note": "本次等待超时，但已有 approve 记录，按已批准处理（不构成二次审批）"}
+            print("      · 审批：本次超时，但已有 approve 记录 → 不覆盖，按已批准处理")
+
+    out = _write_json(_ap_path, result)
     if result.get("decision") != "approve":
         raise ExecutorError(
             f"审批未通过（{result.get('decision')}，渠道={result.get('mode')}，"
@@ -825,22 +900,22 @@ def _adopt_late_decision(ctx: StepContext, ap_path: Path) -> None:
     只做「补记」，不伪造来源：decided_by 照抄裁决文件里的 by（card:...）。
     """
     try:
-        from src.approval.feishu import _decision_path
+        from src.approval.feishu import read_decision_files
 
-        dp = _decision_path(ctx.run_id)
-        if not dp.exists():
+        # 2026-11-25：改成**全候选目录**查找 —— worktree 跑的流水线也要能读到
+        # 主仓库 data/approvals 里写下的裁决（否则「人点了批准」只能靠 mtime 碰运气）。
+        hit = read_decision_files(ctx.run_id)
+        if not hit:
             return
+        dp = Path(hit["path"])
         if ap_path.exists() and dp.stat().st_mtime <= ap_path.stat().st_mtime:
             return
-        data = json.loads(dp.read_text(encoding="utf-8"))
-        decision = str(data.get("decision") or "").lower()
-        if decision not in ("approve", "reject"):
-            return
+        decision = hit["decision"]
         rec = {
             "decision": decision,
-            "decided_by": f"feishu_file:{data.get('by') or '?'}",
-            "feishu_msg_id": data.get("msg_id") or "",
-            "evidence_msg_id": data.get("evidence_msg_id") or "",
+            "decided_by": f"feishu_file:{hit.get('by') or '?'}",
+            "feishu_msg_id": "",
+            "evidence_msg_id": hit.get("evidence_msg_id") or "",
             "mode": "feishu",
             "reason": "补记：卡片裁决晚于审批步（审批步曾超时判 reject）",
             "adopted_from": str(dp),
@@ -892,6 +967,24 @@ def exec_publish(ctx: StepContext) -> dict[str, str]:
     if decision != "approve":
         raise ExecutorError(
             f"发布拦截（门禁2 审批）：decision={decision or '缺失'}，必须 approve 才能发布")
+
+    # ---- 门禁2.2：简介三源对齐（2026-11-25 · 三处卡点之③）----
+    # materials body / run manifest.body / draft.video_desc 三份副本各自可写，
+    # 以前「改一处被另一处覆盖」而且没人吭声；现在发布前按物料正文统一回填，
+    # 有分歧就落 desc_sync.json 并存进 report（谁被覆盖、覆盖成什么，一眼能查）。
+    from src.utils.desc_sync import sync_desc
+    _sync = sync_desc(ctx.run_root)
+    report["desc_sync"] = _sync
+    if not _sync.get("ok"):
+        report["failed"].append({"platform": "*", "gate": "desc_sync",
+                                 "error": _sync.get("error") or "简介三源无法裁决",
+                                 "fix": "补齐物料 body，或手工对齐 manifest.body 与 video_desc"})
+        report["receipt"] = f"🚫 简介三源冲突（{_sync.get('error')}），未发布"
+        return _out()
+    if _sync.get("changed"):
+        print(f"      · 简介三源已对齐到 {_sync['truth']}：{_sync['changed']}")
+    if _sync.get("divergences"):
+        print(f"      · 简介分歧（已按物料回填）：{'；'.join(_sync['divergences'])}")
 
     draft = _load_draft(ctx)
     dry_run = bool(params.get("dry_run", True))

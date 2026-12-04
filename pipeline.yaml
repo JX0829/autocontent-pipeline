@@ -126,10 +126,20 @@ contract:
 providers:
   llm.main:
     kind: llm
-    env: {base_url: LLM_BASE_URL, api_key: LLM_API_KEY, model: LLM_MODEL_MAIN}
+    env:
+      base_url: LLM_BASE_URL
+      api_key: LLM_API_KEY
+      model: LLM_MODEL_MAIN
+    # 请求头：键=头名，值=环境变量名（env 里只放字符串，所以 headers 挂在 provider 层）
+    # opencode zen 网关强制要求这三条（缺 x-opencode-session → 400 MissingSessionID）
+    headers:
+      User-Agent: LLM_HEADER_USER_AGENT
+      x-opencode-client: LLM_HEADER_X_OPENCODE_CLIENT
+      x-opencode-session: LLM_HEADER_X_OPENCODE_SESSION
     schema_out: DraftScriptPayload
     profile:
-      # T1.4 实测标定（2026-11-09，deepseek-v4.1-flash @ 8317）
+      # T1.4 实测标定（2026-11-09，deepseek-v4.1-flash @ 旧 CPA 网关 8317，该网关 11-30 已下线）
+      #   数值仅作历史标定参考；当前端点见 .env 的 LLM_BASE_URL（opencode zen/go）
       #   reasoning 实测 1056~2215（JSON 扩写形态）；真实 draft ≈6100~6700 字符 ≈4000 visible token
       #   → max_tokens = reasoning_reserve(2560) + visible(5632)
       max_tokens: 8192
@@ -140,7 +150,14 @@ providers:
       expected_latency_sec: 25
   llm.fast:
     kind: llm
-    env: {base_url: LLM_BASE_URL, api_key: LLM_API_KEY, model: LLM_MODEL_FAST}
+    env:
+      base_url: LLM_BASE_URL
+      api_key: LLM_API_KEY
+      model: LLM_MODEL_FAST
+    headers:
+      User-Agent: LLM_HEADER_USER_AGENT
+      x-opencode-client: LLM_HEADER_X_OPENCODE_CLIENT
+      x-opencode-session: LLM_HEADER_X_OPENCODE_SESSION
     profile:
       # T1.4 实测：分类任务 max_tokens=1024 时 reasoning 顶满 → finish=length、content 空
       #   抬到 2048 后 reasoning=1099、finish=stop、正常返回单字母

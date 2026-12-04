@@ -29,7 +29,8 @@ SPAN_SAMPLES = (0.2, 1.0, 2.0, 3.5)
 # 否则采到的是分镜画面 → 「OCR 未命中主文案」的假失败（实测踩过）
 COVER_TEXT_SAMPLES = (0.05, 0.15, 0.25, 0.35, 0.45)
 MIN_COVERAGE = 0.55   # 总覆盖率下限（实测：正当成片 0.672~0.969 / 竖版居中 0.396）
-MIN_EDGE = 0.05       # 左右各 8% 带宽覆盖率下限（实测：正当 0.516~1.000 / 竖版居中 0.000）★主判据
+MIN_EDGE = 0.05       # 左右各 8% 带宽覆盖率下限（2026-11-23 起仅记录，不再拦截）
+MIN_CONTENT_RATIO = 0.60  # 内容列宽 / 画布宽 下限 —— 新的主判据（竖版塞横屏实测 0.219）
 MAX_FRAME_DIFF = 8.0   # 灰度平均差上限（仅辅助信息，不再做硬判）
 LEAD_IN_SEC = 0.5      # 横版封面片头时长；无 _body.mp4 时从片头之后采样判画幅
 # 封面「是不是从这条成片抽的」改用 dHash 汉明距离：均值差对 h264 重编码 + 文案叠加太敏感
@@ -89,15 +90,8 @@ def _probe_png(path: str) -> tuple[int, int]:
     return int(w), int(h)
 
 
-def _col_coverage(raw: bytes, w: int, h: int, thresh: float = 3.0) -> tuple[float, float, float]:
-    """按列灰度标准差判断「该列有没有内容」，返回 (总覆盖率, 左 8% 覆盖率, 右 8% 覆盖率)。
-
-    选这个判据的原因（实测分离度，2026-11-09）：
-      正确横屏（全幅铺开）  coverage 0.784~0.969，左右两侧 0.51~1.00
-      竖版封面居中留白      coverage 0.396，左右两侧 **0.000**
-    OCR bbox 跨度对本文案排版不可靠：主标题左对齐只占 39%，OCR 也常常漏读
-    右侧小字号卡片；而「两侧是否成片留白」正是竖版塞横屏的物理特征。
-    """
+def _col_stds(raw: bytes, w: int, h: int) -> list[float]:
+    """每列的灰度标准差序列（列内有内容 → 标准差大）。"""
     stds = []
     for x in range(w):
         vals = raw[x::w]
@@ -108,12 +102,46 @@ def _col_coverage(raw: bytes, w: int, h: int, thresh: float = 3.0) -> tuple[floa
         mean = sum(vals) / n
         var = sum((v - mean) ** 2 for v in vals[::3]) / max(1, len(vals[::3]))
         stds.append(var ** 0.5)
+    return stds
+
+
+def _col_coverage(raw: bytes, w: int, h: int, thresh: float = 3.0) -> tuple[float, float, float]:
+    """按列灰度标准差判断「该列有没有内容」，返回 (总覆盖率, 左 8% 覆盖率, 右 8% 覆盖率)。
+
+    2026-11-23：**不再作为拦截判据**，只写进报告供人工复核。
+    事故：inkling2mini 横版正文集中左半、右侧是 bg_neural_mesh 纯背景（R=0.0），
+    被旧判据「左右各 8% 带宽 ≥5%」拦死；同模板 fsdv15/riemann/minimind 只是背景不同就能过
+    → 说明「单侧纯背景」是版式特性，不是「竖版封面塞横屏」。
+    真正该拦的物理特征是**竖版内容列被居中塞进横屏**（两侧等宽留白、内容列只占画布 ~22%），
+    见 `_column_geometry` / `MIN_CONTENT_RATIO`。
+    """
+    stds = _col_stds(raw, w, h)
 
     def _cov(seq: list[float]) -> float:
         return (sum(1 for s in seq if s > thresh) / len(seq)) if seq else 0.0
 
     band = max(1, int(w * 0.08))
     return _cov(stds), _cov(stds[:band]), _cov(stds[-band:])
+
+
+def _column_geometry(raw: bytes, w: int, h: int, thresh: float = 3.0) -> dict:
+    """量出「内容列」几何：宽度占比 + 左右留白宽度。
+
+    实测分离度（2026-11-23，真实成片正片首帧）：
+      正当横版   ratio 0.861 / 0.906 / 1.000 / 1.000（左对齐留白 96/171px 也算正当）
+      竖版塞横屏 ratio 0.219，左右留白 754/746px（等宽对称）
+    """
+    stds = _col_stds(raw, w, h)
+    content = [i for i, s in enumerate(stds) if s > thresh]
+    if not content:
+        return {"content_ratio": 0.0, "left_bar": w, "right_bar": 0, "content_px": 0}
+    l, r = content[0], content[-1]
+    return {
+        "content_ratio": round((r - l + 1) / w, 3),
+        "left_bar": l,
+        "right_bar": w - 1 - r,
+        "content_px": r - l + 1,
+    }
 
 
 def _bigrams(s: str) -> set[str]:
@@ -284,10 +312,25 @@ def _cover_binding(cover: str | None, video: str | None = None,
 
 def check_landscape(video: str, expect_text: str = "",
                     cover_path: str | None = None,
-                    compare_cover_frame: bool = True) -> tuple[bool, dict]:
+                    compare_cover_frame: bool = True,
+                    expect_ratio: float | None = None,
+                    template: str = "") -> tuple[bool, dict]:
     """compare_cover_frame=False：封面不是「视频第 0 帧」而是合成卡片（SPEC-20261117 §十一），
-    此时不做首帧一致性硬判，只在报告里记 cover_source=composer。"""
-    rep = {"video": video}
+    此时不做首帧一致性硬判，只在报告里记 cover_source=composer。
+
+    `expect_ratio` / `template`：版式特征走参数（模板声明自己的内容列占比下限），
+    这样「正文集中在左半 + 右侧纯背景」的合法版式不会被物理判据误杀。
+    """
+    rep: dict[str, object] = {"video": video}
+    if template:
+        rep["template"] = template
+    if expect_ratio is None:
+        _env = os.environ.get("LANDSCAPE_MIN_CONTENT_RATIO")
+        if _env:
+            try:
+                expect_ratio = float(_env)
+            except ValueError:
+                rep["notes"] = [f"LANDSCAPE_MIN_CONTENT_RATIO 非法：{_env!r}"]
     try:
         w, h = _probe(video)
     except Exception as e:
@@ -314,17 +357,27 @@ def check_landscape(video: str, expect_text: str = "",
     except Exception as e:
         return False, {"error": f"抽帧失败: {e}"}
     cov, left, right = _col_coverage(raw, fw, fh)
+    geo = _column_geometry(raw, fw, fh)
     rep.update({"coverage": round(cov, 3), "edge_left": round(left, 3),
-                "edge_right": round(right, 3)})
-    if cov < MIN_COVERAGE:
-        rep["reason"] = (f"正片内容列覆盖率仅 {cov:.1%}（<{MIN_COVERAGE:.0%}），"
-                         f"画幅两侧留白 → 判定为竖版封面塞横屏（采样 {rep['sample']}）")
+                "edge_right": round(right, 3), **geo})
+
+    # 2026-11-23 判据换成「尺寸 + 版式几何特征」，不再用边缘文字覆盖率：
+    #  · 尺寸：1920x1080（上面已硬判）
+    #  · 几何：内容列宽度占比 —— 竖版内容塞进横屏时两侧等宽留白，内容列只占 ~22%
+    #  · 模板特征：模板可以显式声明 `expect_content_ratio`（画幅版式差异走配置，不写死代码）
+    # 实测：正当横版 0.861/0.906/1.000/1.000；竖版塞横屏 0.219 —— 阈值 0.60 留足余量
+    min_ratio = float(expect_ratio if expect_ratio is not None else MIN_CONTENT_RATIO)
+    if geo["content_ratio"] < min_ratio:
+        where = (f"内容列占比 {geo['content_ratio']:.1%} < 模板要求 {min_ratio:.0%}"
+                 if expect_ratio is not None else
+                 f"内容列只占画布宽 {geo['content_ratio']:.1%}（<{min_ratio:.0%}）→ 判定为竖版内容塞横屏")
+        rep["reason"] = (f"{where}，左右留白 {geo['left_bar']}/{geo['right_bar']}px"
+                         f"（采样 {rep['sample']}）")
         return False, rep
     if left < MIN_EDGE or right < MIN_EDGE:
-        rep["reason"] = (f"左右边缘覆盖率 {left:.1%}/{right:.1%}"
-                         f"（需均 ≥{MIN_EDGE:.0%}），有一侧是纯背景 → 判定为竖版封面塞横屏")
-        return False, rep
-
+        # 只记录：单侧纯背景是版式特性（如 bg_neural_mesh 右侧留空），不是封面塞错
+        rep["note"] = (f"单侧纯背景（左右 {left:.1%}/{right:.1%}），内容列占比 "
+                       f"{geo['content_ratio']:.1%} 正常，按版式特性放行")
     # 辅助信息（不参与判定）：OCR 文字 bbox 跨度中位数，供人工复核版式
     spans = C.ocr_text_spans(Path(video), SPAN_SAMPLES)
     valid = [s for _, s in spans if s is not None]
@@ -425,20 +478,30 @@ def _hook_mode() -> int:
     run_root = payload.get("run_root") or ""
 
     video = arts.get("video_16_9") or ctx.get("video_16_9") or ""
+    # 2026-11-23 修：以前这里是 C.artifact(Path(run_root), …) —— artifact() 要的是整个
+    # payload（它自己从 artifacts/run_root 解析），传 Path 会 AttributeError，于是
+    # 「只给 run_root 不给 artifacts」的 hook 调用直接崩，看起来像判据问题。
     if not video and run_root:
-        video = str(C.artifact(Path(run_root), ctx.get("video_key") or "video_16_9"))
+        _cand = Path(run_root) / (ctx.get("video_key") or "video_16_9.mp4")
+        if not _cand.suffix:
+            _cand = _cand.with_suffix(".mp4")
+        if _cand.exists():
+            video = str(_cand)
     cover = arts.get("cover_16_9") or ctx.get("cover_16_9") or ""
     if not cover and run_root:
-        cover = str(C.artifact(Path(run_root), ctx.get("cover_key") or "cover_16_9"))
+        cover = str(C.artifact(payload, ctx.get("cover_key") or "cover_16_9") or "")
     if not video or not Path(video).exists():
         print(json.dumps({"ok": False, "reason": f"横版产物不存在: {video or '(空)'}"},
                          ensure_ascii=False))
         return 1
 
     _bind = _cover_binding(cover, video=video, want_aspect="landscape")
+    _ratio = ctx.get("expect_content_ratio")
     ok, rep = check_landscape(video, str(ctx.get("expect_text") or ""),
                               cover_path=cover if cover and Path(cover).exists() else None,
-                              compare_cover_frame=(_bind is None))
+                              compare_cover_frame=(_bind is None),
+                              expect_ratio=(float(_ratio) if _ratio not in (None, "") else None),
+                              template=str(ctx.get("template") or ""))
     if _bind:
         rep["cover_source"] = "composer"
         rep["cover_binding"] = {"frame": _bind.get("frame"), "verified": True}
@@ -456,7 +519,8 @@ if __name__ == "__main__":
     cover = sys.argv[3] if len(sys.argv) > 3 else None
     _bind = _cover_binding(cover, video=video, want_aspect="landscape")
     ok, report = check_landscape(video, expect, cover_path=cover,
-                                 compare_cover_frame=(_bind is None))
+                                 compare_cover_frame=(_bind is None),
+                                 template=os.environ.get("TEMPLATE", ""))
     if _bind:
         report["cover_source"] = "composer"
         report["cover_binding"] = {"frame": _bind.get("frame"), "verified": True}

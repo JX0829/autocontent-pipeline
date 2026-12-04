@@ -33,11 +33,10 @@ EMPTY_PHRASES = (
     "拭目以待", "不容忽视", "值得思考", "我们拭目",
 )
 
-BANNED = {
-    "绝对化": ("最好", "最强", "第一", "唯一", "绝对", "百分百", "史上", "顶级", "最高级", "最佳", "最优"),
-    "煽动": ("震惊", "炸了", "封杀", "内幕", "重磅", "突发", "崩了", "完蛋", "彻底凉"),
-    "引流": ("加V", "加v", "私信我", "公众号", "二维码", "主页置顶", "后台回复", "领取源码", "求源码"),
-}
+# 词表单一真源在 src/utils/banned_words.py —— 生成期（hotspot_extractor.scrub_takes +
+# SYSTEM_PROMPT 注入）与发布前门禁共用同一份，避免「生成时不知道禁什么、事后才拦」。
+from src.utils.banned_words import GROUPS as BANNED  # noqa: E402
+from src.utils.banned_words import find_hits  # noqa: E402
 
 
 def _clean(text: str) -> str:
@@ -87,10 +86,8 @@ def check_creator_takes(scenes: list, fact_summary: str = "") -> list[str]:
             if phrase in take:
                 errors.append(f"[scene {idx}] creator_take 含空话「{phrase}」，没有信息量")
 
-        for kind, words in BANNED.items():
-            hit = [w for w in words if w in take]
-            if hit:
-                errors.append(f"[scene {idx}] creator_take 含{kind}词 {hit}")
+        for kind, words in find_hits(take).items():
+            errors.append(f"[scene {idx}] creator_take 含{kind}词 {words}")
 
     return errors
 

@@ -50,7 +50,8 @@ class Manifest:
     body: str | None = None
     source_url: str | None = None
     account: str | None = None
-    images: list[str] = field(default_factory=list)
+    # 片中插图：字符串（老物料）或 {url|path, source, scene_index}（SPEC-20261120）
+    images: list[Any] = field(default_factory=list)
     task_id: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -63,7 +64,18 @@ class Manifest:
         if self.source_url:
             parts.append(f"<source_url>{self.source_url}</source_url>")
         if self.images:
-            parts.append("<images>\n" + "\n".join(f"- {u}" for u in self.images) + "\n</images>")
+            def _fmt(u: Any) -> str:
+                if isinstance(u, dict):
+                    src = u.get("url") or u.get("path") or u.get("src") or ""
+                    extra = []
+                    if u.get("source"):
+                        extra.append(f"来源：{u['source']}")
+                    if u.get("scene_index") is not None:
+                        extra.append(f"第 {u['scene_index']} 幕")
+                    return f"- {src}" + (f"（{'，'.join(extra)}）" if extra else "")
+                return f"- {u}"
+
+            parts.append("<images>\n" + "\n".join(_fmt(u) for u in self.images) + "\n</images>")
         parts.append("</material>")
         parts.append(
             "【硬约束】只能基于上述物料扩写，严禁引入物料中不存在的事实、数字或结论；"
@@ -98,7 +110,8 @@ def load_manifest(src: str | Path | dict[str, Any]) -> Manifest:
         body=(str(data["body"]).strip() if data.get("body") else None),
         source_url=(str(data["source_url"]).strip() if data.get("source_url") else None),
         account=(str(data["account"]).strip() if data.get("account") else None),
-        images=[str(x) for x in images] if isinstance(images, list) else [],
+        # 不能 str() 强转：{url,source,scene_index} 会被压成 repr 字符串，插图就丢了结构
+        images=list(images) if isinstance(images, list) else [],
         task_id=(str(data["task_id"]).strip() if data.get("task_id") else None),
         raw=data,
     )
@@ -270,12 +283,47 @@ def target_duration_sec(data: dict[str, Any] | None) -> int:
     return DEFAULT_TEXTBOOK_DURATION_SEC
 
 
+
+def validate_inline_images(manifest: dict[str, Any]) -> list[str]:
+    """片中插图条目的语义校验（SPEC-20261120 R3/R6）。
+
+    schema 只能说话「数组里每项是字符串 or 对象」，说不出「对象必须带 source 与
+    scene_index」。按既有惯例（跨元素规则用代码补位）在这里补齐：
+      · 对象形态缺 source / scene_index → 报错（不许静默挂错分镜）
+      · 字符串形态 → 不报错（老物料兼容），运行时由 inline_images 丢弃并告警
+      · 条数 > 3 不报错（R6 要求「第 4 张起丢弃并告警」，在 stage 阶段处理）
+    """
+    errors: list[str] = []
+    images = manifest.get("images")
+    if images is None:
+        return errors
+    if not isinstance(images, list):
+        return [f"images: 类型应为 array，实际 {type(images).__name__}"]
+    for i, item in enumerate(images):
+        if not isinstance(item, dict):
+            continue
+        where = f"images[{i}]"
+        if not str(item.get("source") or "").strip():
+            errors.append(f"{where}: 缺 source（插图必须署名来源，否则不许上画面）")
+        if item.get("scene_index") is None:
+            errors.append(f"{where}: 缺 scene_index（无法确定挂第几幕）")
+        elif not isinstance(item.get("scene_index"), int) or isinstance(item.get("scene_index"), bool):
+            errors.append(f"{where}: scene_index 必须是整数，实际 {type(item.get('scene_index')).__name__}")
+        else:
+            if int(item["scene_index"]) < 0:
+                errors.append(f"{where}: scene_index 不能为负（{item['scene_index']}）")
+        if not any(str(item.get(k) or "").strip() for k in ("url", "path", "src")):
+            errors.append(f"{where}: 缺 url/path")
+    return errors
+
 def validate(manifest: Manifest | dict[str, Any]) -> list[str]:
     """按 manifest.schema.json 校验 + 品类专属语义规则，返回错误列表（空 = 通过）。"""
     data = manifest.raw if isinstance(manifest, Manifest) else manifest
     if not isinstance(data, dict):
         return [f"物料必须是 JSON object，实际 {type(data).__name__}"]
-    return _validate_node(data, schema()) + validate_textbook_story(data)
+    return (_validate_node(data, schema())
+            + validate_textbook_story(data)
+            + validate_inline_images(data))
 
 
 def require_valid(manifest: Manifest | dict[str, Any]) -> Manifest:
@@ -289,6 +337,6 @@ def require_valid(manifest: Manifest | dict[str, Any]) -> Manifest:
 __all__ = [
     "Manifest", "schema", "load_manifest", "validate", "require_valid", "SCHEMA_PATH",
     "CONTENT_TYPE_DEFAULT", "CONTENT_TYPE_TEXTBOOK", "TEXTBOOK_MIN_FACTS",
-    "content_type_of", "validate_textbook_story", "target_duration_sec",
+    "content_type_of", "validate_textbook_story", "validate_inline_images", "target_duration_sec",
     "DEFAULT_TEXTBOOK_DURATION_SEC",
 ]

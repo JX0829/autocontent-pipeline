@@ -192,6 +192,16 @@ class LLMClient:
         self.base_url = os.environ[str(env_map["base_url"])]
         self.api_key = os.environ[str(env_map["api_key"])]
         self.model = os.environ[str(env_map["model"])]
+        # 请求头：pipeline.yaml 只写「头名 → 环境变量名」，值全在 .env。
+        # opencode zen 网关缺 x-opencode-session 会直接 400 MissingSessionID，
+        # 所以这类网关必开的头必须走 default_headers 随每次请求发出。
+        self.default_headers: dict[str, str] = {}
+        header_map = self.provider.get("headers") or {}
+        if isinstance(header_map, dict):
+            for header_name, env_key in header_map.items():
+                val = os.getenv(str(env_key), "").strip()
+                if val:
+                    self.default_headers[str(header_name)] = val
 
         self._client = client  # 注入点（测试用）
         self.last_usage: Usage | None = None
@@ -208,11 +218,14 @@ class LLMClient:
                 raise ConfigError(
                     f"openai 不可用（解释器 {sys.executable}）：{type(exc).__name__}: {exc}"
                 ) from exc
-            self._client = OpenAI(
-                api_key=self.api_key,
-                base_url=self.base_url,
-                timeout=float(self.profile["timeout_sec"]),
-            )
+            kwargs: dict[str, Any] = {
+                "api_key": self.api_key,
+                "base_url": self.base_url,
+                "timeout": float(self.profile["timeout_sec"]),
+            }
+            if self.default_headers:
+                kwargs["default_headers"] = self.default_headers
+            self._client = OpenAI(**kwargs)
         return self._client
 
     def _record(self, usage: Usage, status: str, extra: dict[str, Any] | None = None) -> None:

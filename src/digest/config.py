@@ -18,7 +18,28 @@ DEFAULT_CONFIG_PATH = PROJ / "config" / "trends.yaml"
 # 小品（速报使用方）的资产目录：默认仍指这里，换机器要改 config/trends.yaml
 XIAO_PIN_DATA = Path("/Users/a1/Downloads/workspace/team/agents_context/xiao-pin/data")
 
-KNOWN_SOURCES = ("blog", "x", "hf", "arxiv", "github", "reddit")
+KNOWN_SOURCES = ("blog", "media", "x", "hf", "arxiv", "github", "reddit")
+
+# 官方源（credibility=official）的**迁移前默认值**：trends.yaml 没写 official 时用它，
+# 保证「配置缺失 = 旧行为」这条不变量。2026-11-25 起官方源以 yaml 为准。
+DEFAULT_OFFICIAL_SOURCES = (
+    {"name": "openai", "label": "OpenAI 官方", "kind": "rss",
+     "urls": ["https://openai.com/news/rss.xml", "https://openai.com/index/rss.xml"]},
+    {"name": "deepmind", "label": "DeepMind 官方", "kind": "rss",
+     "urls": ["https://deepmind.google/blog/rss.xml"]},
+    {"name": "googleai", "label": "Google AI 官方", "kind": "rss",
+     "urls": ["https://blog.google/technology/ai/rss/"]},
+    {"name": "metaai", "label": "Meta 官方工程博客", "kind": "rss",
+     "urls": ["https://engineering.fb.com/feed/"]},
+    {"name": "msr", "label": "微软研究院", "kind": "rss",
+     "urls": ["https://www.microsoft.com/en-us/research/feed/"]},
+    {"name": "nvidia", "label": "NVIDIA 新闻", "kind": "rss", "urls": ["https://nvidianews.nvidia.com/rss"]},
+    {"name": "huggingface", "label": "Hugging Face 官方", "kind": "rss",
+     "urls": ["https://huggingface.co/blog/feed.xml"]},
+    {"name": "anthropic", "label": "Anthropic 官方", "kind": "html",
+     "urls": ["https://www.anthropic.com/news"], "link_pattern": "/news/"},
+)
+OFFICIAL_KINDS = ("rss", "html", "sitemap")
 
 # 迁移前行为：4 板块 9 条、48h 窗口、顺延补齐、X 只用 fetcher 默认查询
 LEGACY_SECTIONS: List[Dict[str, Any]] = [
@@ -111,6 +132,18 @@ def validate(cfg: Dict[str, Any]) -> Dict[str, Any]:
     days = cfg.get("dedupe_window_days")
     if not isinstance(days, (int, float)) or days <= 0:
         raise ConfigError(f"dedupe_window_days 必须是正数，实际 {days!r}")
+    # 官方源白名单：kind / urls / link_pattern 写错必须当场炸（否则那一源静默 0 条）
+    for s_ in ((cfg.get("official") or {}).get("sources") or []):
+        nm = s_.get("name") or "<无 name>"
+        if not s_.get("label"):
+            raise ConfigError(f"official 源 {nm} 缺 label")
+        if s_.get("kind") not in OFFICIAL_KINDS:
+            raise ConfigError(f"official 源 {nm} 的 kind={s_.get('kind')!r}（可选 {OFFICIAL_KINDS}）")
+        if not s_.get("urls"):
+            raise ConfigError(f"official 源 {nm} 没有 urls")
+        if s_.get("kind") in ("html", "sitemap") and not s_.get("link_pattern"):
+            raise ConfigError(f"official 源 {nm} 是 {s_.get('kind')}，必须给 link_pattern")
+
     for key in ("seen_file", "snapshot_file"):
         if not (cfg.get("paths") or {}).get(key):
             raise ConfigError(f"paths.{key} 不能为空")
@@ -130,6 +163,25 @@ def load(path: Optional[str | Path] = None) -> Dict[str, Any]:
     return validate(cfg)
 
 
+def official_sources(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """官方源清单（trends.yaml official.sources，缺省回落到迁移前 8 源）。"""
+    cfg = cfg if cfg is not None else load()
+    srcs = ((cfg.get("official") or {}).get("sources")) or list(DEFAULT_OFFICIAL_SOURCES)
+    out = []
+    for s_ in srcs:
+        d = dict(s_)
+        urls = d.get("urls") or []
+        d["urls"] = [urls] if isinstance(urls, str) else list(urls)
+        out.append(d)
+    return out
+
+
+def official_disabled(cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """查过但没有机器可读出口的厂商（只用于报告，不参与抓取）。"""
+    cfg = cfg if cfg is not None else load()
+    return list((cfg.get("official") or {}).get("disabled") or [])
+
+
 def legacy() -> Dict[str, Any]:
     """迁移前行为（A/B 对照用）：不读文件。"""
     return validate(copy.deepcopy(DEFAULTS))
@@ -138,6 +190,18 @@ def legacy() -> Dict[str, Any]:
 def missing_path_warnings(cfg: Dict[str, Any]) -> List[str]:
     """去重库/快照所在目录不存在时告警（口径 4：换机器会拿到空库，重复率反而飙升）。"""
     out = []
+    # 官方源白名单：kind / urls / link_pattern 写错必须当场炸（否则那一源静默 0 条）
+    for s_ in ((cfg.get("official") or {}).get("sources") or []):
+        nm = s_.get("name") or "<无 name>"
+        if not s_.get("label"):
+            raise ConfigError(f"official 源 {nm} 缺 label")
+        if s_.get("kind") not in OFFICIAL_KINDS:
+            raise ConfigError(f"official 源 {nm} 的 kind={s_.get('kind')!r}（可选 {OFFICIAL_KINDS}）")
+        if not s_.get("urls"):
+            raise ConfigError(f"official 源 {nm} 没有 urls")
+        if s_.get("kind") in ("html", "sitemap") and not s_.get("link_pattern"):
+            raise ConfigError(f"official 源 {nm} 是 {s_.get('kind')}，必须给 link_pattern")
+
     for key in ("seen_file", "snapshot_file"):
         p = Path(cfg["paths"][key])
         if not p.parent.exists():

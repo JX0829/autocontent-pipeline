@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from pathlib import Path
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -237,8 +239,16 @@ def fill_caption(page, text: str) -> bool:
               const wantLines = String(exp).split(NL).filter(x => x.trim()).length;
               const want = norm(exp);
               const gotNorm = norm(flat);
-              return {ok: gotNorm === want && lines >= wantLines,
-                      textOk: gotNorm === want, lines, blocks, innerLines, wantLines,
+              // 2026-11-23 第三次复发：`lines >= wantLines` 曾与内容一致**同在一个 ok 判据里**，
+              // 平台把 `\n\n` 折叠成 `\n`（或直接并段）时块数变少 → 明明内容一字不差却判失败，
+              // 只能每次手工把 `\n\n` 改成 `\n` 绕过。排版是平台行为，不能卡发布：
+              //   · textOk  = 去空白后内容一致（硬判据）
+              //   · layoutOk = 段数是否保持（仅证据，不拦）
+              return {ok: gotNorm === want,
+                      textOk: gotNorm === want,
+                      layoutOk: lines >= wantLines,
+                      merged: Math.max(0, wantLines - lines),
+                      lines, blocks, innerLines, wantLines,
                       linesSource: blocks ? 'block_children' : 'inner_text',
                       gotLen: gotNorm.length, wantLen: want.length};
             }""",
@@ -258,6 +268,12 @@ def fill_caption(page, text: str) -> bool:
 
     res = insert_caption(page, editor, body, logger=logger)
     ok, dom = _dom_ok()
+    if ok and dom.get("merged"):
+        # 内容一致、只是平台把空行并掉了 —— 记录证据，不拦发布（2026-11-23 第三次复发）
+        logger.info("CAPTION_LAYOUT_MERGED: 段落被平台合并 merged=%s lines=%s wantLines=%s，"
+                    "内容一致（内容长度 %s==%s）→ 放行",
+                    dom.get("merged"), dom.get("lines"), dom.get("wantLines"),
+                    dom.get("gotLen"), dom.get("wantLen"))
     if not ok:
         # insert_caption 的「换行数 ≥2」在 ACE 编辑器里是假红（段落是 .ace-line div，
         # innerText 不含 \n），所以以 DOM 判据为准；真不合格才清空重试一次。
@@ -265,11 +281,18 @@ def fill_caption(page, text: str) -> bool:
         _clear()
         res = insert_caption(page, editor, body, logger=logger)
         ok, dom = _dom_ok()
+        if ok and dom.get("merged"):
+            logger.info("CAPTION_LAYOUT_MERGED（重试后）: merged=%s，内容一致 → 放行",
+                        dom.get("merged"))
+        if not ok:
+            logger.error("CAPTION_TEXT_MISMATCH: gotLen=%s wantLen=%s lines=%s wantLines=%s "
+                         "（只有内容不一致才拦；段数差异不拦）",
+                         dom.get("gotLen"), dom.get("wantLen"), dom.get("lines"), dom.get("wantLines"))
     logger.info("正文写入 策略=%s 校验=%s", res["strategy"], dom)
     return ok
 
 
-def fill_topics(page, topics, log_obj=None) -> dict:
+def fill_topics(page, topics, log_obj=None, expected_body: Optional[str] = None) -> dict:
     """把 `#话题` 变成抖音的**真话题节点**（不是纯文本）。
 
     2026-11-16 实测：纯文本 `#大模型` 发布后在抖音只是文字；只有在描述框里
@@ -279,6 +302,12 @@ def fill_topics(page, topics, log_obj=None) -> dict:
 
     所以这里逐个话题：敲 `#关键词` → 等联想项 → 点匹配项 → 数 `[data-mention="#"]` 增量。
     没有匹配项时如实记录（不假装成功），并补一个空格让后续话题不粘连。
+
+    2026-11-25（glm54-1）：联想项把 `#GLM-5.4` 插成 `#GLM5`，剩下的 `4#G455LLM`
+    当纯文本留在正文尾部；旧清理只认「声明 tag 的后缀」，这种碎片全不匹配 → 放行 → 发布被
+    CAPTION_MISMATCH 拦。现在两处收紧：
+      · 芯片文字与声明不符 **不计数**，并把这个错插的芯片删掉（不再留着当「已落地」）；
+      · 传入 expected_body 时用 `enforce_body_text()` 按**正文本身**兜底，多一个字都不许过。
 
     返回 {"declared": [...], "landed": [...], "ok": bool, "problems": [...]}
     """
@@ -379,6 +408,7 @@ def fill_topics(page, topics, log_obj=None) -> dict:
         except Exception:  # noqa: BLE001
             return False
 
+    tag_cleanups: list = []
     for tag in want:
         got = False
         for attempt in (1, 2):                   # 每个话题最多试两次（面板偶尔不刷新）
@@ -392,8 +422,8 @@ def fill_topics(page, topics, log_obj=None) -> dict:
                     """(kw) => {
                       const names = [...document.querySelectorAll('[class*=tag-hash-view-name]')]
                           .filter(e => e.offsetHeight);
-                      const pick = names.find(e => (e.innerText || '').trim() === kw)
-                                || names.find(e => (e.innerText || '').trim().startsWith(kw));
+                      // 只认**精确匹配**：startswith 会点到 #GLM5 这种半截话题（glm54-1 的残渣来源）
+                      const pick = names.find(e => (e.innerText || '').trim() === kw);
                       if (!pick) return '';
                       const item = pick.closest('[class*=tag-hash]').parentElement
                                 || pick.closest('[class*=tag-]');
@@ -424,10 +454,21 @@ def fill_topics(page, topics, log_obj=None) -> dict:
                     chip = ""
                 _chip_clean = chip.lstrip("#").strip()
                 if _chip_clean and _chip_clean != tag:
-                    problems.append(f"#{tag} 落地芯片文字被平台改写为 {chip!r}")
-                    log.error(f"[douyin] 话题芯片文字不符：期望 #{tag}，实际 {chip!r}（残片来源）")
-                else:
-                    landed.append(tag)
+                    # 平台只吃了半截（#GLM-5.4 → #GLM5），留着它等于把一个错话题发出去，
+                    # 而且被裁掉的部分会以纯文本形式留在正文里（4#G455LLM 就这么来的）。
+                    log.error(f"[douyin] 话题芯片文字不符：期望 #{tag}，实际 {chip!r} → 撤回该芯片")
+                    _chip_removed = _drop_last_chip(page, log)
+                    if not _chip_removed and _count_mentions(page) > before:
+                        _chip_removed = _undo_to_chip_baseline(page, before, log)
+                    problems.append(f"#{tag} 落地芯片被平台改写为 {chip!r}，"
+                                    + ("已撤回（话题未生效）" if _chip_removed else "撤回失败（按正文兜底清残渣）"))
+                    _drop_typed(tag)
+                    if expected_body:
+                        _bc = enforce_body_text(page, expected_body, log)
+                        tag_cleanups.extend(_bc.get("removed") or [])
+                    got = False
+                    continue
+                landed.append(tag)
                 got = True
                 log.info(f"[douyin] 话题落地 #{tag}（联想项 {clicked or '?'}，chip={chip!r}，第 {attempt} 次）")
                 break
@@ -444,8 +485,16 @@ def fill_topics(page, topics, log_obj=None) -> dict:
             problems.append(f"#{tag} 无匹配联想项，已跳过（不写纯文本，避免尾部残渣）")
             log.warning(f"[douyin] 话题 #{tag} 无匹配联想项，跳过不写（防尾部残渣）")
 
-    # ── R7：清尾部游离文本（联想项只吃掉 `#`+首字符，余下如「据隐私」「wen4」残留）──
-    repaired = _repair_tail(page, want, log)
+    # ── R7：清尾部游离文本 ──
+    # 有 expected_body 就用「正文锚定」判据（任何形状的多余文字都清）；
+    # 没有才退回旧的「声明 tag 后缀」启发式（兼容老调用方）。
+    repaired: list = []
+    body_check = {"ok": True, "removed": [], "reason": "skipped"}
+    if expected_body:
+        body_check = enforce_body_text(page, expected_body, log)
+        repaired = list(body_check.get("removed") or [])
+    else:
+        repaired = _repair_tail(page, want, log)
 
     # ── R8：终态校验 —— 真话题数 == 声明数，且尾部无游离文本 ──
     final_count = _count()
@@ -457,11 +506,17 @@ def fill_topics(page, topics, log_obj=None) -> dict:
         problems.append(f"真话题节点 {final_count} != 声明 {len(declared)}（按纯文本保留）")
     if stray:
         problems.append(f"描述尾部残留游离文本 {stray!r}")
-    ok = not stray
+    if expected_body and not body_check.get("ok"):
+        stray = stray or f"正文多出文字（{body_check.get('reason')}）"
+        problems.append(f"正文回读与期望正文不一致：{body_check.get('reason')}"
+                        f"{'，已清 ' + str(body_check.get('removed')) if body_check.get('removed') else ''}")
+        ok = False
+    ok = not stray and (body_check.get("ok") if expected_body else True)
     if not ok:
         log.error(f"[douyin] 话题终态不合格：count={final_count}/{len(declared)} tail={tail!r} stray={stray!r}")
     return {"declared": declared, "landed": landed, "ok": ok, "problems": problems,
-            "count": final_count, "tail": tail, "tail_repaired": repaired, "stray": stray}
+            "count": final_count, "tail": tail, "tail_repaired": repaired + tag_cleanups,
+            "stray": stray, "body_check": body_check}
 
 
 def _editor_tail(page, n: int = 24) -> str:
@@ -489,6 +544,183 @@ def _editor_tail(page, n: int = 24) -> str:
             }""", n) or "")
     except Exception:  # noqa: BLE001
         return ""
+
+
+_CHIP_SEL_JS = '[data-mention], span.topic, span[data-type="topic"]'
+
+
+def _norm_body(text: str) -> str:
+    """正文比对口径：去零宽/NBSP/全部空白（与 providers/douyin._content_key 同源思路）。"""
+    t = str(text or "").replace("\u200b", "").replace("\u200c", "").replace("\u200d", "")
+    t = t.replace("\ufeff", "").replace("\xa0", " ").replace("\u3000", " ")
+    return re.sub(r"\s+", "", t)
+
+
+def _body_text(page) -> str:
+    """描述编辑器的**纯正文**（跳过话题芯片），原样返回。"""
+    try:
+        return str(page.evaluate(
+            """() => {
+              const ed = document.querySelector('div[contenteditable="true"]');
+              if (!ed) return '';
+              const sel = '[data-mention], span.topic, span[data-type="topic"]';
+              const walker = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
+              let out = '', node;
+              while ((node = walker.nextNode())) {
+                const p = node.parentElement;
+                if (p && p.closest(sel)) continue;
+                out += node.textContent || '';
+              }
+              return out;
+            }"""
+        ) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _select_tail_chars(page, n: int) -> bool:
+    """选中纯正文末尾 n 个**原始字符**（跳过芯片），交给原生 Backspace 删。"""
+    try:
+        return bool(page.evaluate(
+            """(n) => {
+              const ed = document.querySelector('div[contenteditable="true"]');
+              if (!ed || n <= 0) return false;
+              const sel = '[data-mention], span.topic, span[data-type="topic"]';
+              const walker = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
+              const chars = [];
+              let node;
+              while ((node = walker.nextNode())) {
+                const p = node.parentElement;
+                if (p && p.closest(sel)) continue;
+                const t = node.textContent || '';
+                for (let i = 0; i < t.length; i++) chars.push([node, i]);
+              }
+              if (chars.length < n) return false;
+              const a = chars[chars.length - n], b = chars[chars.length - 1];
+              const r = document.createRange();
+              r.setStart(a[0], a[1]);
+              r.setEnd(b[0], b[1] + 1);
+              const s = window.getSelection();
+              s.removeAllRanges();
+              s.addRange(r);
+              ed.focus();
+              return true;
+            }""", n))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _drop_last_chip(page, log) -> bool:
+    """删掉最后一个话题芯片（联想项插错字时用；先 Range 选中再原生 Backspace）。"""
+    before = _count_mentions(page)
+    try:
+        picked = page.evaluate(
+            """() => {
+              const sel = '[data-mention], span.topic, span[data-type="topic"]';
+              const ed = document.querySelector('div[contenteditable="true"]');
+              const nodes = [...(ed || document).querySelectorAll(sel)];
+              if (!nodes.length) return false;
+              const last = nodes[nodes.length - 1];
+              const r = document.createRange();
+              r.selectNode(last);
+              const s = window.getSelection();
+              s.removeAllRanges();
+              s.addRange(r);
+              ed.focus();
+              return true;
+            }"""
+        )
+        if not picked:
+            return False
+        page.keyboard.press("Backspace")
+        page.wait_for_timeout(200)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[douyin] 删除错插芯片失败：{type(exc).__name__}: {exc}")
+        return False
+    after = _count_mentions(page)
+    if after >= before:
+        log.warning(f"[douyin] 删除错插芯片未生效（{before}→{after}）")
+        return False
+    return True
+
+
+def _undo_to_chip_baseline(page, base: int, log, max_steps: int = 3) -> bool:
+    """把话题芯片数撤回 baseline（编辑器 undo）。
+
+    2026-11-25 真机：`[data-mention]` 芯片是 ProseMirror 原子节点，**Range 选中 + Backspace/Delete
+    五种组合全部无效**（1→1）；但 `⌘Z` 能撤掉。撤一次只把芯片变回文本 `#GLM`，
+    撤两次才彻底消失 —— 所以撤完必须再用 `enforce_body_text` 清掉这段残留文本。
+    """
+    for _ in range(max_steps):
+        try:
+            if _count_mentions(page) <= base:
+                return True
+            page.keyboard.press("Meta+z")
+            page.wait_for_timeout(420)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"[douyin] undo 撤回芯片失败：{type(exc).__name__}: {exc}")
+            return False
+    left = _count_mentions(page)
+    if left > base:
+        log.error(f"[douyin] 芯片撤回未达成（{base}→{left}），后续按正文兜底清残渣")
+    return left <= base
+
+
+def enforce_body_text(page, expected_body: str, log, rounds: int = 3) -> dict:
+    """**正文锚定**的残渣清理：芯片之外的文字必须等于期望正文。
+
+    2026-11-25 glm54-1：联想项把 `#GLM-5.4` 插成 `#GLM5`，剩下的 `4#G455LLM`
+    作为纯文本留在正文尾部；旧判据 `_stray_tail()` 只认「声明 tag 的后缀」，
+    这种碎片一个都不匹配 → 判 ok=True 放行 → 发布时回读 244 vs 237 判死。
+
+    现在的判据不看碎片长什么样，只看**正文本身有没有多东西**：
+      1. 归一化（去空白/零宽）后与期望一致 → 通过；
+      2. 只是尾部多出 N 个字符 → 选中尾部 N 个原始字符，原生 Backspace 删；
+      3. 差异在中间（正文被改/丢字/乱序）→ 不许猜，报 BODY_TEXT_MISMATCH 交上层拦。
+    每轮删完都比一次话题芯片数，减少就立刻中止（不许吃芯片）。
+    """
+    exp_key = _norm_body(expected_body)
+    removed = []
+    if not exp_key:
+        return {"ok": True, "removed": [], "reason": "no_expect"}
+    for _ in range(rounds):
+        view = _body_text(page)
+        view_key = _norm_body(view)
+        if view_key == exp_key:
+            return {"ok": True, "removed": removed, "reason": ""}
+        if not view_key.startswith(exp_key):
+            log.error(f"[douyin] 正文已被改写（非尾部残渣），拒绝自动修："
+                      f"view={view_key[:40]!r} expect={exp_key[:40]!r}")
+            return {"ok": False, "removed": removed, "reason": "BODY_TEXT_MISMATCH"}
+        extra = len(view_key) - len(exp_key)
+        n_raw, cnt = 0, 0
+        for ch in reversed(view):
+            n_raw += 1
+            if ch not in " \t\n\r\u00a0\u3000\u200b\u200c\u200d\ufeff":
+                cnt += 1
+            if cnt >= extra:
+                break
+        before_chips = _count_mentions(page)
+        if not _select_tail_chars(page, n_raw):
+            log.warning(f"[douyin] 尾部残渣 {n_raw} 字无法选中（可能跨芯片），停止清理")
+            return {"ok": False, "removed": removed, "reason": "RESIDUE_NOT_SELECTABLE"}
+        try:
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(220)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"[douyin] 清尾部残渣失败：{type(exc).__name__}: {exc}")
+            return {"ok": False, "removed": removed, "reason": "BACKSPACE_FAILED"}
+        after_chips = _count_mentions(page)
+        if after_chips < before_chips:
+            log.error(f"[douyin] 清残渣误伤芯片（{before_chips}→{after_chips}），中止")
+            return {"ok": False, "removed": removed, "reason": "CHIP_DAMAGED"}
+        removed.append(view[-n_raw:])
+        log.warning(f"[douyin] 清掉正文尾部残渣 {view[-n_raw:]!r}（{n_raw} 字）")
+    view_key = _norm_body(_body_text(page))
+    ok = view_key == exp_key
+    if not ok:
+        log.error(f"[douyin] 正文残渣清理 {rounds} 轮未收敛：仍多 {len(view_key) - len(exp_key)} 字")
+    return {"ok": ok, "removed": removed, "reason": "" if ok else "RESIDUE_REMAINS"}
 
 
 def _stray_tail(tail: str, tags) -> str:

@@ -7,7 +7,39 @@ version: 1
 # ── 信源开关（R2）──────────────────────────────────────────────
 # false 时完全不调用 fetch_huggingface_daily_papers / fetch_arxiv_ai_papers，
 # 顺带省掉两次 30s 超时预算。以后要开，改回 true 即可。
-papers: false
+papers: true   # 2026-11-20 选项C：开启论文信源（arXiv + HF daily papers），最硬的一手来源
+
+# ── 官方源白名单（2026-11-25 增补国内厂商）──────────────────────
+# 只登记**机器可读**的官方出口：RSS/Atom、服务端渲染列表页（html）、sitemap。
+# 没登记的（如 Seed 字节）不是没查，是查过没有可用出口 —— 见 disabled 里的原因。
+# kind 取值：
+#   rss     : RSS 2.0 / Atom（多 URL 兜底，按顺序试）
+#   html    : 服务端渲染的列表页，用 link_pattern 捞出条目链接
+#   sitemap : sitemap.xml，用 link_pattern 过滤出文章 URL
+# 全部计入 credibility=official（以源为准，不看文案）。
+official:
+  sources:
+    # ── 海外（原有 8 源，保持不动）────────────────────────────
+    - {name: openai,      label: OpenAI 官方,     kind: rss, urls: ["https://openai.com/news/rss.xml", "https://openai.com/index/rss.xml"]}
+    - {name: deepmind,    label: DeepMind 官方,   kind: rss, urls: ["https://deepmind.google/blog/rss.xml"]}
+    - {name: googleai,    label: Google AI 官方,  kind: rss, urls: ["https://blog.google/technology/ai/rss/"]}
+    - {name: metaai,      label: Meta 官方工程博客, kind: rss, urls: ["https://engineering.fb.com/feed/"]}
+    - {name: msr,         label: 微软研究院,       kind: rss, urls: ["https://www.microsoft.com/en-us/research/feed/"]}
+    - {name: nvidia,      label: NVIDIA 新闻,     kind: rss, urls: ["https://nvidianews.nvidia.com/releases.xml", "https://blogs.nvidia.com/feed/"]}
+    - {name: huggingface, label: Hugging Face 官方, kind: rss, urls: ["https://huggingface.co/blog/feed.xml"]}
+    - {name: anthropic,   label: Anthropic 官方,  kind: html, urls: ["https://www.anthropic.com/news"], link_pattern: "/news/"}
+    # ── 国内厂商（2026-11-25 增补，URL 均实测连通）──────────────
+    - {name: zhipu,    label: 智谱官方,       kind: html, urls: ["https://www.zhipuai.cn/news"], link_pattern: "/zh/research/\\d+"}
+    - {name: minimax,  label: MiniMax 官方,   kind: html, urls: ["https://www.minimaxi.com/news"], link_pattern: "/blog/"}
+    - {name: deepseek, label: DeepSeek 官方,  kind: sitemap, urls: ["https://api-docs.deepseek.com/sitemap.xml"], link_pattern: "/news/"}
+    - {name: kimi,     label: Kimi 官方,      kind: html, urls: ["https://platform.moonshot.cn/blog"], link_pattern: "/blog/posts/"}
+    - {name: qwen,     label: 通义 Qwen 官方,  kind: rss, urls: ["https://qwenlm.github.io/blog/index.xml"]}
+    - {name: hunyuan,  label: 腾讯混元官方,    kind: rss, urls: ["https://github.com/Tencent-Hunyuan/HunyuanVideo/releases.atom", "https://github.com/Tencent-Hunyuan/HunyuanDiT/releases.atom"]}
+    - {name: stepfun,  label: 阶跃星辰官方,    kind: rss, urls: ["https://github.com/stepfun-ai/Step1X-3D/releases.atom", "https://github.com/stepfun-ai/Step-Audio/releases.atom"]}
+    - {name: modelbest, label: 面壁智能官方,   kind: rss, urls: ["https://github.com/OpenBMB/MiniCPM/releases.atom", "https://github.com/OpenBMB/MiniCPM-o/releases.atom"]}
+  # 查过但**没有可用官方出口**的（不许编造 URL，也不许拿第三方转载冒充官方）
+  disabled:
+    - {name: seed, label: Seed 字节, reason: "seed.bytedance.com 是 SPA，服务端无列表；sitemap 只有 37 条产品页，无 research/news 路径"}
 
 # ── 去重口径（R3）──────────────────────────────────────────────
 dedupe_window_days: 5     # 去重库滑动窗口（旧行为 2 天）
@@ -34,19 +66,31 @@ x:
 # merge    : true = 同板块多个源合成一个池子统一排序 + 跨源去重
 sections:
   - id: official_x
-    title: '🛰 Section 1: 官方公告 + 一线动态 (官方 1 + X 2 · 近 7 天/2 天)'
+    title: '🛰 Section 1: 官方公告 + 一线动态 (官方 2 + 媒体 1 · 近 7 天/3 天)'
     link_label: 查看原文
     total: 3
     sources:
-      - {name: blog, count: 1, max_days: 7, limit: 8, timeout_sec: 25}   # 实测：limit=4 时热门 4 条全在 7 天去重库里 → 官方位空着
-      - {name: x, count: null, max_days: 2}
+      - {name: blog, count: 2, max_days: 7, limit: 10, timeout_sec: 30}   # 官方第一层（7 源并发，R1/R5）
+      - {name: media, count: 1, max_days: 3, limit: 8, timeout_sec: 20}   # 媒体第二层，credibility=media（R2）
+      - {name: x, count: 1, max_days: 2}                                  # X 条目一律沉线索池，不占正文位（R7）
+
+  # R3 论文层必须有承载板块：打开 papers 才出，位置在 Section 1 之后
+  # max_days 用 7 而不是 3：HF daily papers 上游滞后约 5 天（实测 11-23 拉到的最近一条是 11-18），
+  # 3 天口径会让该板块长期恒空；宁缺勿凑仍由 fill_gap=false 保证。
+  - id: papers
+    title: '📄 Section 2: 论文与开源技术 (arXiv / HF daily papers · 近 7 天)'
+    link_label: 查看论文
+    total: 2
+    sources:
+      - {name: hf, count: 1, max_days: 7, limit: 6, timeout_sec: 20}
+      - {name: arxiv, count: 1, max_days: 7, limit: 6, timeout_sec: 20}
 
   - id: open_source
-    title: '🔥 Section 2: 开源爆款 + 社区热议 (GitHub + Reddit 合并池 · 2~3 条)'
+    title: '🔥 Section 3: 开源爆款 + 社区热议 (GitHub + Reddit 合并池 · 2~3 条)'
     link_label: 查看原文
     total: 3
     min_expected: 2          # 少于这个数就在正文里显式告警（不许静默缩水）
     merge: true
     sources:
-      - {name: github, count: 3, max_days: null, limit: 15, timeout_sec: 25, sort: stars_today}  # limit=6 时全是昨天已发的爆款
-      - {name: reddit, count: 3, max_days: 2, limit: 15, timeout_sec: 25}
+      - {name: github, count: 2, max_days: null, limit: 15, timeout_sec: 25, sort: stars_today}   # 2：留 1 个名额给 Reddit，否则合并池永远是 GitHub 独吞  # limit=6 时全是昨天已发的爆款
+      - {name: reddit, count: 2, max_days: 2, limit: 15, timeout_sec: 25}
