@@ -145,14 +145,23 @@ def filter_and_dedup(
     max_days: Optional[int] = None,
     now_cst: Optional[datetime.datetime] = None,
     fill_gap: bool = True,
+    stats: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, Any]]:
     """时效门禁 + 去重。
 
     fill_gap=False 就是 R3 的「宁缺勿凑」：新鲜条目不够就少出，绝不回捞看过的凑数
     （旧行为反向：从有效候选里顺延补齐，这正是「每天都是那几个」的元凶）。
+
+    stats：可选计数器。板块抓空时必须能区分「源真的 0 条」和「候选都被去重窗口吃了」，
+    否则正文只能写一句万金油「上游抓取为空」，把去重问题误报成上游故障。
     """
     if now_cst is None:
         now_cst = datetime.datetime.now(TZ_SHANGHAI)
+    if stats is None:
+        stats = {}
+    for k in ("candidates", "out_of_window", "in_seen", "fresh"):
+        stats.setdefault(k, 0)
+    stats["candidates"] += len(candidates)
 
     valid_time: List[Dict[str, Any]] = []
     for it in candidates:
@@ -160,6 +169,7 @@ def filter_and_dedup(
         raw_pub = raw_info.get("created_at") or raw_info.get("published_at") or it.get("published_at")
         dt_cst = parse_to_cst(raw_pub)
         if max_days is not None and not is_within_days(dt_cst, max_days, now_cst):
+            stats["out_of_window"] += 1
             continue
         if dt_cst:
             it["formatted_cst"] = dt_cst.strftime("%Y-%m-%d %H:%M (UTC+8)")
@@ -177,15 +187,21 @@ def filter_and_dedup(
             fresh.append(it)
             if len(fresh) >= count:
                 break
+        else:
+            stats["in_seen"] += 1
 
-    if fill_gap and len(fresh) < count:
+    stats["fresh"] += len(fresh)
+
+    picked = fresh[:count]
+    if fill_gap and len(picked) < count:
+        # 旧行为（fill_gap=True）：新鲜不够就顺延补齐，允许回捞本窗口内已展示过的条目
         for it in valid_time:
-            if it not in fresh:
-                fresh.append(it)
-            if len(fresh) >= count:
+            if it not in picked:
+                picked.append(it)
+            if len(picked) >= count:
                 break
+    return picked[:count]
 
-    return fresh[:count]
 
 
 # ── 跨源实体（R1 合并池用）──────────────────────────────────────
@@ -271,10 +287,15 @@ def fetch_x_pool(xcfg: Dict[str, Any], fallback_limit: int = 8) -> List[Dict[str
 
 # ── 板块 ────────────────────────────────────────────────────────
 def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, Any],
-                     now_cst: datetime.datetime) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
-    """按板块配置抓取 + 过滤，返回 (条目, 告警, 线索池条目)。
+                     now_cst: datetime.datetime) -> Tuple[List[Dict[str, Any]], List[str],
+                                                           List[Dict[str, Any]], Dict[str, Any]]:
+    """按板块配置抓取 + 过滤，返回 (条目, 告警, 线索池条目, 诊断)。
 
     R7：rumor 一律不进正文，沉到线索池；官方位为空时**不准用 rumor 补位**（R9）。
+    诊断（diag）用来在正文里说清「为什么这一块是空的」：源真的 0 条（no_candidates）
+    / 候选都被时效窗口挡掉（out_of_window）/ 候选都在去重窗口里出现过（all_seen）
+    / 只有 rumor（only_rumor）。以前这四种情况一律写「上游抓取为空」，把去重问题
+    误报成上游故障。
     """
     notes: List[str] = []
     total = int(sec["total"])
@@ -283,6 +304,8 @@ def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, A
     pool: List[Dict[str, Any]] = []
     rumors: List[Dict[str, Any]] = []
     official_sources = [s["name"] for s in sec["sources"] if s["name"] in ("blog", "media")]
+    diag: Dict[str, Any] = {"section": sec.get("id"), "sources": [], "stats": {
+        "candidates": 0, "out_of_window": 0, "in_seen": 0, "fresh": 0}}
 
     for src in sec["sources"]:
         name = src["name"]
@@ -296,6 +319,8 @@ def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, A
             want += 2
         if want <= 0:
             continue
+        src_stat = {"name": name, "candidates": 0, "out_of_window": 0,
+                    "in_seen": 0, "fresh": 0, "kept": 0, "error": ""}
         try:
             if name == "x":
                 raw = fetch_x_pool(cfg.get("x") or {}, fallback_limit=int(src.get("limit", 8)))
@@ -307,12 +332,18 @@ def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, A
             notes.append(f"信源 {name} 抓取异常：{type(exc).__name__}: {exc}")
             _warn(notes[-1])
             raw = []
+            src_stat["error"] = f"{type(exc).__name__}"
 
         raw = _sort_source(name, raw, src)
+        stats: Dict[str, int] = {}
         picked = filter_and_dedup(raw, seen, count=want,
                                   max_days=src.get("max_days"),
                                   now_cst=now_cst,
-                                  fill_gap=bool(cfg.get("fill_gap", True)))
+                                  fill_gap=bool(cfg.get("fill_gap", True)),
+                                  stats=stats)
+        src_stat.update({k: stats.get(k, 0) for k in ("candidates", "out_of_window", "in_seen", "fresh")})
+        for k, v in stats.items():
+            diag["stats"][k] = diag["stats"].get(k, 0) + v
 
         # 第三处 R6/R7：打可信度档位；rumor 不进正文，沉线索池
         if credibility.enabled():
@@ -328,6 +359,8 @@ def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, A
                     notes.append(f"{name} 源 1 条属 {tier}，已沉到线索池（共 {len(rumors)} 条）")
             picked = keep
 
+        src_stat["kept"] = len(picked)
+        diag["sources"].append(src_stat)
         grouped[name] = picked
         pool.extend(picked)
         used += len(picked)
@@ -356,21 +389,73 @@ def _collect_section(sec: Dict[str, Any], cfg: Dict[str, Any], seen: Dict[str, A
         if not any(it.get("credibility") == "official" for it in pool):
             notes.append("本期官方源为空（OpenAI/Anthropic/DeepMind 等），首条可能为媒体或论文")
 
-    return pool, notes, rumors
+    diag["reason"] = _empty_reason(pool, rumors, diag["stats"], sec)
+    return pool, notes, rumors, diag
 
 
-def render_digest(sections_out: List[Tuple[Dict[str, Any], List[Dict[str, Any]], List[str]]],
+def _empty_reason(pool: List[Dict[str, Any]], rumors: List[Dict[str, Any]],
+                  stats: Dict[str, int], sec: Dict[str, Any]) -> str:
+    """板块为空的真实原因（供正文如实展示，不许再用万金油文案）。"""
+    if pool:
+        return ""
+    cands = int(stats.get("candidates", 0))
+    out_win = int(stats.get("out_of_window", 0))
+    in_seen = int(stats.get("in_seen", 0))
+    fresh = int(stats.get("fresh", 0))
+    if cands == 0:
+        return "no_candidates"
+    if fresh > 0 and rumors:
+        return "only_rumor"
+    if fresh == 0 and in_seen > 0 and out_win == 0:
+        return "all_seen"
+    if fresh == 0 and out_win > 0 and in_seen == 0:
+        return "out_of_window"
+    return "mixed"
+
+
+def empty_reason_text(reason: str, diag: Dict[str, Any], sec: Dict[str, Any],
+                      dedupe_days: Optional[float] = None) -> str:
+    """把空态原因翻译成一句人话（正文用）。"""
+    st = (diag or {}).get("stats") or {}
+    cands = int(st.get("candidates") or 0)
+    out_win = int(st.get("out_of_window") or 0)
+    in_seen = int(st.get("in_seen") or 0)
+    days = f"{dedupe_days:g}" if isinstance(dedupe_days, (int, float)) else "?"
+    max_days = next((s.get("max_days") for s in (sec or {}).get("sources", []) if s.get("max_days")), None)
+    if reason == "no_candidates":
+        names = "、".join(s["name"] for s in (diag or {}).get("sources", [])) or "本板块源"
+        return f"⚠️ **上游 0 条**：{names} 全部抓空/异常（逐源原因见末尾「源异常」）"
+    if reason == "all_seen":
+        return (f"⚠️ **无新增可发**：{cands} 条候选全部在 {days} 天去重窗口内出现过，"
+                f"按「宁缺勿凑」不回捞旧条目")
+    if reason == "out_of_window":
+        return (f"⚠️ **时效内无新增**：{cands} 条候选均超出本板块时效窗口"
+                f"{f'（近 {max_days} 天）' if max_days else ''}")
+    if reason == "only_rumor":
+        return "⚠️ **本轮只有未核实线索**：可信度不足的条目已全部沉入下方线索池（R7 不进正文）"
+    if reason == "mixed":
+        return (f"⚠️ **无新增可发**：候选 {cands} 条（{out_win} 条超出时效、"
+                f"{in_seen} 条已在 {days} 天去重窗口内），按「宁缺勿凑」跳过")
+    return "⚠️ **本轮该板块无可用条目**"
+
+
+
+def render_digest(sections_out: List[Tuple],
                   now_cst: datetime.datetime,
                   rumors: Optional[List[Dict[str, Any]]] = None,
-                  health_warnings: Optional[List[str]] = None) -> Tuple[str, Dict[str, Any]]:
+                  health_warnings: Optional[List[str]] = None,
+                  dedupe_days: Optional[float] = None) -> Tuple[str, Dict[str, Any]]:
     date_str = now_cst.strftime("%Y-%m-%d %H:%M (UTC+8)")
     lines = [f"# 🚀 【全网前沿 AI 实时技术与热点综合速报】({date_str})\n"]
     snapshot: Dict[str, Any] = {}
     idx = 1
-    for sec, items, notes in sections_out:
+    for entry in sections_out:
+        sec, items, notes = entry[0], entry[1], entry[2]
+        diag = entry[3] if len(entry) > 3 else {}
         lines.append(f"## {sec['title']}")
         if not items:
-            lines.append("- ⚠️ **本轮该板块上游抓取为空（超时或无符合时效的新增条目），已跳过，非内容缺失。**\n")
+            reason = str((diag or {}).get("reason") or "")
+            lines.append("- " + empty_reason_text(reason, diag, sec, dedupe_days) + "\n")
             continue
         if notes:
             lines.append(f"- ⚠️ {'；'.join(notes)}")
@@ -468,7 +553,7 @@ def build_unified_hotspot_digest(cfg: Optional[Dict[str, Any]] = None,
     sections_out = []
     all_rumors: List[Dict[str, Any]] = []
     for sec in cfg["sections"]:
-        items, notes, rumors = _collect_section(sec, cfg, seen, now_cst)
+        items, notes, rumors, diag = _collect_section(sec, cfg, seen, now_cst)
         if not cfg.get("papers", True) and not any(s["name"] not in PAPER_SOURCES for s in sec["sources"]):
             _warn(f"板块「{sec['id']}」只有论文源，papers=off 时整块跳过")
             continue
@@ -482,7 +567,7 @@ def build_unified_hotspot_digest(cfg: Optional[Dict[str, Any]] = None,
             if uid and any(str(r.get("unique_id") or r.get("url") or "") == uid for r in all_rumors):
                 continue
             all_rumors.append(it)
-        sections_out.append((sec, items, notes))
+        sections_out.append((sec, items, notes, diag))
 
     # R4：源健康度（官方 + 媒体层的抓空）
     from src.crawlers.atomic_fetchers import LAST_SOURCE_HEALTH
@@ -491,7 +576,8 @@ def build_unified_hotspot_digest(cfg: Optional[Dict[str, Any]] = None,
 
     text, snapshot = render_digest(sections_out, now_cst,
                                    rumors=all_rumors[:5],
-                                   health_warnings=health_warnings)
+                                   health_warnings=health_warnings,
+                                   dedupe_days=cfg.get("dedupe_window_days"))
     if writing:
         save_seen_trends(seen, seen_path, float(cfg["dedupe_window_days"]))
         save_digest_snapshot(snapshot, snap_path)

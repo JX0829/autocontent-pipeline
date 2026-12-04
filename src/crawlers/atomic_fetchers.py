@@ -18,6 +18,7 @@ import subprocess
 import hashlib
 import html as _html
 import urllib.request
+import urllib.error
 from functools import partial
 from urllib.parse import urljoin
 import urllib.parse
@@ -587,7 +588,13 @@ def fetch_reddit_tech(
             # 官方 RSS 若触发 429 或限流，平滑降级至开源 Reddit 实时归档 API
             try:
                 archive_url = f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&limit=5"
-                areq = urllib.request.Request(archive_url, headers={"User-Agent": "curl/7.88.1"})
+                # UA 不能用 curl：归档 API 对 curl/脚本 UA 直接 422（2026-11-28 实测），
+                # 浏览器 UA 才返回 200。
+                areq = urllib.request.Request(archive_url, headers={
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                    "Accept": "application/json",
+                })
                 with urllib.request.urlopen(areq, timeout=timeout_sec) as aresp:
                     adata = json.loads(aresp.read().decode("utf-8"))
                     for post in adata.get("data", []):
@@ -1015,7 +1022,8 @@ OFFICIAL_FEEDS = [
     ("openai", "OpenAI 官方", ["https://openai.com/news/rss.xml", "https://openai.com/index/rss.xml"]),
     ("deepmind", "DeepMind 官方", ["https://deepmind.google/blog/rss.xml"]),
     ("googleai", "Google AI 官方", ["https://blog.google/technology/ai/rss/"]),
-    ("metaai", "Meta AI 官方", ["https://ai.meta.com/blog/rss/"]),
+    # ai.meta.com/blog/rss 2026-11-28 实测 400（该出口已不可用），改抓 Meta 官方工程博客
+    ("metaai", "Meta 官方工程博客", ["https://engineering.fb.com/feed/"]),
     ("msr", "微软研究院", ["https://www.microsoft.com/en-us/research/feed/"]),
     ("nvidia", "NVIDIA 新闻", ["https://nvidianews.nvidia.com/rss"]),
     ("huggingface", "Hugging Face 官方", ["https://huggingface.co/blog/feed.xml"]),
@@ -1024,8 +1032,12 @@ OFFICIAL_HTML = [
     ("anthropic", "Anthropic 官方", "https://www.anthropic.com/news"),
 ]
 # 第二层：具名权威媒体（credibility=media，不进「官方」位）
+# Reuters 官方 RSS（www.reuters.com/technology/rss）2026-11-28 实测返回 401，
+# feeds.reuters.com 更是 SSL EOF（域名已停用），所以改走 Google News 的 site: 检索源
+# —— 条目仍然是 Reuters 原文（title 尾部带 " - Reuters"），不拿第三方转载冒充。
 MEDIA_FEEDS = [
-    ("reuters", "Reuters 科技", ["https://www.reuters.com/technology/rss"]),
+    ("reuters", "Reuters 科技",
+     ["https://news.google.com/rss/search?q=when:3d+site:reuters.com+technology&hl=en-US&gl=US&ceid=US:en"]),
     ("arstechnica", "Ars Technica", ["https://feeds.arstechnica.com/arstechnica/technology-lab"]),
     ("verge", "The Verge AI", ["https://www.theverge.com/rss/ai-artificial-intelligence/index.xml"]),
     ("ieee", "IEEE Spectrum", ["https://spectrum.ieee.org/feeds/feed.rss"]),
@@ -1122,21 +1134,52 @@ def _blog_get(url: str, timeout: float = 20.0) -> str:
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Encoding": "gzip, identity",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        # 2026-11-28 Meta 事故：源早被下线（ai.meta.com/blog/rss 返回 404/400），
+        # 旧代码只报 `fetch_error:HTTPError`，看不出是「源地址死了」还是「网络抖」，
+        # 于是连着 54 轮被当成临时故障。这里把状态码带出来。
+        raise FeedFetchError(f"HTTP{exc.code} {exc.reason}", status=exc.code, url=url) from exc
     if raw[:2] == b"\x1f\x8b":
         raw = gzip.decompress(raw)
     return raw.decode("utf-8", errors="replace")
 
 
+class FeedFetchError(Exception):
+    """抓取阶段的错误（带 HTTP 状态码，供 source health 精确归因）。"""
+
+    def __init__(self, msg: str, status: int = 0, url: str = ""):
+        super().__init__(msg)
+        self.status = status
+        self.url = url
+
+
+def _looks_like_html(text: str) -> bool:
+    """响应体是网页而不是 feed —— CDN 拦截/登录墙的典型表现。
+
+    之前这种响应会一路走到 `ET.fromstring` 才炸，日志报「RSS 解析失败」，
+    把「源被挡了」误诊成「解析器坏了」（NVIDIA 就是这么被误判的）。
+    """
+    head = (text or "")[:600].lstrip().lower()
+    return head.startswith("<!doctype html") or head.startswith("<html") or "<head" in head
+
+
+class FeedParseError(Exception):
+    """解析阶段的错误：拿到的东西根本不是一个 feed（或 XML 坏了）。"""
+
+
 def _parse_feed_items(xml_text: str, limit: int) -> List[Dict[str, Any]]:
     """解析 RSS 2.0 / Atom，返回 title/link/date/summary"""
     out: List[Dict[str, Any]] = []
+    if _looks_like_html(xml_text):
+        # 不是解析器的问题：拿到的是网页（反爬/登录墙），据实报出来
+        raise FeedParseError("响应是 HTML 网页而不是 RSS/Atom（大概率被 CDN 拦截）")
     try:
         root = ET.fromstring(xml_text.encode("utf-8", errors="replace"))
     except Exception as exc:
-        print(f"[WARN: 官方博客 RSS 解析失败: {exc}]", file=sys.stderr)
-        return out
+        raise FeedParseError(f"{exc}") from exc
 
     def _txt(el) -> str:
         return "".join(el.itertext()).strip() if el is not None else ""
@@ -1196,12 +1239,22 @@ def _fetch_one_feed(key: str, label: str, urls, parser, limit: int, timeout_sec:
     for url in (urls if isinstance(urls, (list, tuple)) else [urls]):
         try:
             text = _blog_get(url, timeout_sec)
+        except FeedFetchError as exc:
+            # 带状态码：404/400 = 源地址已失效（要换 URL），429/503 = 限流（等下一轮）
+            reason = f"fetch_error:HTTP{exc.status or '?'}"
+            print(f"[source] {label} ← {url} 抓取失败（{exc.status or '?'}）", file=sys.stderr)
+            continue
         except Exception as exc:  # noqa: BLE001 — 单源失败只记账，不影响其他源
             low = str(exc).lower()
             reason = "timeout" if ("timed out" in low or "timeout" in low) else f"fetch_error:{type(exc).__name__}"
             continue
         try:
             entries = parser(text, max(limit * 3, 6))
+        except FeedParseError as exc:
+            reason = f"parse_error:{str(exc)[:60]}"
+            print(f"[WARN: {label} 不是有效 feed：{exc}]", file=sys.stderr)
+            entries = []
+            continue
         except Exception as exc:  # noqa: BLE001
             reason = f"parse_error:{type(exc).__name__}"
             entries = []

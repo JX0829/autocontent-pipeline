@@ -23,9 +23,9 @@ official:
     - {name: openai,      label: OpenAI 官方,     kind: rss, urls: ["https://openai.com/news/rss.xml", "https://openai.com/index/rss.xml"]}
     - {name: deepmind,    label: DeepMind 官方,   kind: rss, urls: ["https://deepmind.google/blog/rss.xml"]}
     - {name: googleai,    label: Google AI 官方,  kind: rss, urls: ["https://blog.google/technology/ai/rss/"]}
-    - {name: metaai,      label: Meta AI 官方,    kind: rss, urls: ["https://ai.meta.com/blog/rss/"]}
+    - {name: metaai,      label: Meta 官方工程博客, kind: rss, urls: ["https://engineering.fb.com/feed/"]}
     - {name: msr,         label: 微软研究院,       kind: rss, urls: ["https://www.microsoft.com/en-us/research/feed/"]}
-    - {name: nvidia,      label: NVIDIA 新闻,     kind: rss, urls: ["https://nvidianews.nvidia.com/rss"]}
+    - {name: nvidia,      label: NVIDIA 新闻,     kind: rss, urls: ["https://nvidianews.nvidia.com/releases.xml", "https://blogs.nvidia.com/feed/"]}
     - {name: huggingface, label: Hugging Face 官方, kind: rss, urls: ["https://huggingface.co/blog/feed.xml"]}
     - {name: anthropic,   label: Anthropic 官方,  kind: html, urls: ["https://www.anthropic.com/news"], link_pattern: "/news/"}
     # ── 国内厂商（2026-11-25 增补，URL 均实测连通）──────────────

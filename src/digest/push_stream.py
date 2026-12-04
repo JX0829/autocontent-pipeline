@@ -102,9 +102,18 @@ def main(argv: Optional[list] = None) -> int:
 
     text, snapshot = build_unified_hotspot_digest(digest_config.load(args.config),
                                                   writing=not args.dry_run)
+    body_keys = [k for k in snapshot if str(k).isdigit()]
     if args.build_only:
         print(text)
         print(f"\n[Info: build-only, {len(snapshot)} items]")
+        return 0
+
+    # 正文 0 条时不推送：空速报会让用户以为「上游挂了」，实际多半是去重窗口吃干了。
+    # 原因已经写在正文各板块里（scripts/test_digest_empty_state.py 有用例锁定）。
+    if not body_keys:
+        print(text)
+        print("SKIP_EMPTY_DIGEST 本轮无正文条目，不推送空速报", file=sys.stderr)
+        print("SKIP_EMPTY_DIGEST")
         return 0
 
     app_id, app_secret = get_env_creds()
